@@ -21,12 +21,16 @@ from bookings.services import (
     reschedule_appointment,
     update_appointment_status,
 )
-from config.exceptions import BusinessRuleError
+from config.exceptions import BusinessRuleError, ConflictError
 from moderation.models import AuditLog
 from moderation.services import moderate_user, review_salon
 from notifications.models import Notification
 from notifications.scheduler import start_scheduler, stop_scheduler
-from notifications.services import dispatch_expo_push, send_due_reminders
+from notifications.services import (
+    dispatch_expo_push,
+    notify_appointment_event,
+    send_due_reminders,
+)
 from reviews.models import Review, ReviewPhoto
 from reviews.services import create_review
 from salons.models import (
@@ -38,6 +42,7 @@ from salons.models import (
     StaffService,
     StaffShift,
 )
+from salons.serializers import SalonDetailSerializer
 
 BAKU_TZ = ZoneInfo("Asia/Baku")
 LOCAL_STORAGES = {
@@ -918,3 +923,190 @@ def test_admin_moderation_audit_logs_categories_and_suspension_effects(api_clien
     # Direct service invalid status guard check
     with pytest.raises(BusinessRuleError):
         review_salon(fx["admin"], pending_salon.id, "PENDING", "Invalid transition")
+
+
+@pytest.mark.django_db
+def test_reviews_notifications_moderation_edge_cases(
+    api_client, auth_client, monkeypatch, settings
+):
+    fx = _setup_fixture("edg")
+    past_day = timezone.now().astimezone(BAKU_TZ).date() - timedelta(days=2)
+    future_day = timezone.now().astimezone(BAKU_TZ).date() + timedelta(days=2)
+    appt_done = _create_appt_direct(
+        customer=fx["customer"],
+        salon=fx["salon"],
+        staff=fx["staff1"],
+        service=fx["service"],
+        code="BML-EDG001",
+        start_dt=_baku_dt(past_day, 10, 0),
+        appt_status=Appointment.Status.COMPLETED,
+    )
+
+    cust_client = auth_client(fx["customer"])
+    admin_client = auth_client(fx["admin"])
+
+    # Review 404, invalid photo_urls, oversized photo, IntegrityError race, and serializer fallback
+    assert (
+        cust_client.post(
+            "/api/reviews/", {"appointment_id": 999999, "rating": 5}, format="json"
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+    assert (
+        cust_client.post(
+            "/api/reviews/",
+            {
+                "appointment_id": appt_done.id,
+                "rating": 5,
+                "photo_urls": ["ftp://bad-scheme.example.com/p.jpg"],
+            },
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    oversized = SimpleUploadedFile(
+        "huge.jpg", b"x" * (5 * 1024 * 1024 + 1), content_type="image/jpeg"
+    )
+    with pytest.raises(BusinessRuleError):
+        create_review(fx["customer"], appt_done.id, 5, "Too big", [oversized])
+
+    with patch("reviews.services.Review.objects.create", side_effect=IntegrityError("dup")):
+        with pytest.raises(ConflictError):
+            create_review(fx["customer"], appt_done.id, 5, "Race")
+
+    rev = create_review(
+        fx["customer"],
+        appt_done.id,
+        5,
+        "Verified",
+        photo_urls=["https://cdn.example.com/edg.jpg"],
+    )
+    raw_detail = SalonDetailSerializer(Salon.objects.get(pk=fx["salon"].id)).data
+    assert raw_detail["review_count"] == 1
+    assert raw_detail["reviews"][0]["id"] == rev.id
+    assert raw_detail["reviews"][0]["photos"][0]["image_url"] == "https://cdn.example.com/edg.jpg"
+
+    # Notifications edge cases: is_read filter, EXPO_ACCESS_TOKEN header, missing appt, scheduler
+    Notification.objects.create(
+        user=fx["customer"],
+        appointment=appt_done,
+        type=Notification.Type.STATUS_CHANGED,
+        title="Done",
+        body="Appointment completed",
+        is_read=True,
+    )
+    Notification.objects.create(
+        user=fx["customer"],
+        appointment=appt_done,
+        type=Notification.Type.BOOKING_CONFIRMED,
+        title="Booked",
+        body="Confirmed",
+        is_read=False,
+    )
+    assert cust_client.get("/api/notifications/?is_read=true").data["count"] == 1
+    assert cust_client.get("/api/notifications/?is_read=false").data["count"] == 1
+    assert cust_client.get("/api/notifications/?is_read=invalid").status_code == (
+        status.HTTP_400_BAD_REQUEST
+    )
+
+    monkeypatch.setenv("EXPO_ACCESS_TOKEN", "expo-secret-token")
+    with patch("notifications.services.requests.post") as mock_post:
+        mock_post.return_value.raise_for_status.return_value = None
+        assert dispatch_expo_push(["ExponentPushToken[abc]"], "Hi", "There") is True
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer expo-secret-token"
+
+    assert notify_appointment_event(999999, Notification.Type.STATUS_CHANGED) == []
+
+    settings.ENABLE_REMINDER_SCHEDULER = True
+    with patch("notifications.scheduler.BackgroundScheduler") as mock_sched_cls:
+        mock_sched = mock_sched_cls.return_value
+        mock_sched.running = True
+        started = start_scheduler()
+        assert started is mock_sched
+        mock_sched.add_job.assert_called_once()
+        mock_sched.start.assert_called_once()
+        assert start_scheduler() is mock_sched
+        stop_scheduler()
+        mock_sched.shutdown.assert_called_once_with(wait=False)
+    settings.ENABLE_REMINDER_SCHEDULER = False
+
+    # Moderation filters, 404s, owner suspension hiding salon, audit log filters & category PATCH
+    assert admin_client.get("/api/admin/salons/").data["count"] >= 1
+    assert admin_client.get("/api/admin/salons/?status=INVALID").status_code == (
+        status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        admin_client.patch(
+            "/api/admin/salons/999999/review/", {"status": "APPROVED"}, format="json"
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+    assert admin_client.get("/api/admin/users/?role=CUSTOMER&is_active=true&search=Customer").data[
+        "count"
+    ] >= 1
+    assert admin_client.get("/api/admin/users/?role=BOGUS").status_code == (
+        status.HTTP_400_BAD_REQUEST
+    )
+    assert admin_client.get("/api/admin/users/?is_active=maybe").status_code == (
+        status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        admin_client.patch(
+            "/api/admin/users/999999/moderate/", {"is_active": False}, format="json"
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+    # Suspending salon owner hides their APPROVED salon from public discovery and blocks bookings
+    assert (
+        admin_client.patch(
+            f"/api/admin/users/{fx['owner'].id}/moderate/",
+            {"is_active": False, "reason": "Owner suspended"},
+            format="json",
+        ).status_code
+        == status.HTTP_200_OK
+    )
+    assert fx["salon"].id not in [s["id"] for s in api_client.get("/api/salons/").data["results"]]
+    assert (
+        cust_client.post(
+            "/api/appointments/",
+            {
+                "salon_id": fx["salon"].id,
+                "service_ids": [fx["service"].id],
+                "start_datetime": _baku_dt(future_day, 12, 0).isoformat(),
+            },
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    filtered_logs = admin_client.get(
+        "/api/admin/audit-logs/?action=USER_SUSPENDED&target_type=USER"
+    )
+    assert filtered_logs.status_code == status.HTTP_200_OK
+    assert filtered_logs.data["count"] >= 1
+
+    cat_a = admin_client.post("/api/admin/categories/", {"name": "Cat A"}, format="json").data
+    cat_b = admin_client.post("/api/admin/categories/", {"name": "Cat B"}, format="json").data
+    assert admin_client.get(f"/api/admin/categories/{cat_a['id']}/").status_code == (
+        status.HTTP_200_OK
+    )
+    assert admin_client.get("/api/admin/categories/999999/").status_code == (
+        status.HTTP_404_NOT_FOUND
+    )
+    assert (
+        admin_client.patch(
+            f"/api/admin/categories/{cat_a['id']}/", {"name": ""}, format="json"
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        admin_client.patch(
+            f"/api/admin/categories/{cat_a['id']}/", {"name": cat_b["name"]}, format="json"
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert admin_client.delete("/api/admin/categories/999999/").status_code == (
+        status.HTTP_404_NOT_FOUND
+    )
