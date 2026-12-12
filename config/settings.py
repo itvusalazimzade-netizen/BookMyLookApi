@@ -31,6 +31,9 @@ INSTALLED_APPS = [
     "accounts",
     "salons",
     "bookings",
+    "reviews",
+    "notifications",
+    "moderation",
 ]
 
 MIDDLEWARE = [
@@ -186,5 +189,13 @@ SPECTACULAR_SETTINGS = {
         "SalonStatusEnum": "salons.models.Salon.Status",
         "AppointmentStatusEnum": "bookings.models.Appointment.Status",
         "InSalonPaymentStatusEnum": "bookings.models.InSalonPayment.Status",
+        "NotificationTypeEnum": "notifications.models.Notification.Type",
+        "StaffTimeOffTypeEnum": "salons.models.StaffTimeOff.Type",
     },
+}
+
+ENABLE_REMINDER_SCHEDULER = os.getenv("ENABLE_REMINDER_SCHEDULER", "False").lower() in {
+    "1",
+    "true",
+    "yes",
 }

@@ -58,18 +58,27 @@ PAYMENT_SETTLEMENT_ALLOWED_STATUSES = (
 
 
 def _notify_booking_confirmed(appointment_id: int) -> None:
-    """Extension hook for Task 6 notification dispatch after booking commit."""
-    return None
+    """Dispatch BOOKING_CONFIRMED notifications after transaction commit."""
+    from notifications.models import Notification
+    from notifications.services import notify_appointment_event
+
+    notify_appointment_event(appointment_id, Notification.Type.BOOKING_CONFIRMED)
 
 
 def _notify_booking_cancelled(appointment_id: int) -> None:
-    """Extension hook for Task 6 notification dispatch after cancellation commit."""
-    return None
+    """Dispatch CANCELLED notifications after transaction commit."""
+    from notifications.models import Notification
+    from notifications.services import notify_appointment_event
+
+    notify_appointment_event(appointment_id, Notification.Type.CANCELLED)
 
 
 def _notify_status_changed(appointment_id: int) -> None:
-    """Extension hook for Task 6 notification dispatch after reschedule/status commit."""
-    return None
+    """Dispatch STATUS_CHANGED notifications after transaction commit."""
+    from notifications.models import Notification
+    from notifications.services import notify_appointment_event
+
+    notify_appointment_event(appointment_id, Notification.Type.STATUS_CHANGED)
 
 
 def _ensure_baku_aware(dt: datetime) -> datetime:
