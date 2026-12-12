@@ -625,8 +625,87 @@ def create_owner_salon(owner: User, data: Mapping[str, Any]) -> Salon:
         raise BusinessRuleError({"tax_id": "A salon with this tax_id already exists."}) from exc
 
 
+def _check_owner_salon_mutable(salon: Salon) -> None:
+    if salon.status in (Salon.Status.REJECTED, Salon.Status.SUSPENDED):
+        raise ForbiddenActionError(f"Cannot modify a salon in {salon.status} status.")
+
+
+def _validate_owner_salon_updates(salon: Salon, data: Mapping[str, Any]) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    for text_field in ("name", "address", "city", "phone", "email"):
+        if text_field in data:
+            val = (data.get(text_field) or "").strip()
+            if not val:
+                raise BusinessRuleError({text_field: f"{text_field} cannot be blank."})
+            updates[text_field] = val.lower() if text_field == "email" else val
+
+    if "description" in data:
+        updates["description"] = (data.get("description") or "").strip()
+
+    if "gender_type" in data:
+        gender_val = (data.get("gender_type") or "").strip().upper()
+        if gender_val not in Salon.GenderType.values:
+            raise BusinessRuleError(
+                {"gender_type": f"gender_type must be one of {list(Salon.GenderType.values)}."}
+            )
+        updates["gender_type"] = gender_val
+
+    if "latitude" in data or "longitude" in data:
+        lat, lng = _validate_coordinates(
+            data.get("latitude", salon.latitude),
+            data.get("longitude", salon.longitude),
+        )
+        if "latitude" in data:
+            updates["latitude"] = lat
+        if "longitude" in data:
+            updates["longitude"] = lng
+
+    if "tax_id" in data:
+        new_tax_id = (data.get("tax_id") or "").strip()
+        if not new_tax_id:
+            raise BusinessRuleError({"tax_id": "tax_id cannot be blank."})
+        if Salon.objects.exclude(pk=salon.pk).filter(tax_id__iexact=new_tax_id).exists():
+            raise BusinessRuleError({"tax_id": "A salon with this tax_id already exists."})
+        updates["tax_id"] = new_tax_id
+
+    return updates
+
+
 def update_owner_salon(owner: User, salon_id: int, data: Mapping[str, Any]) -> Salon:
     """Update owner's salon; resets CHANGES_REQUESTED -> PENDING, blocks REJECTED/SUSPENDED."""
+    # Pre-lock ownership/status/field checks avoid external media uploads on invalid requests.
+    pre_salon = get_owned_salon(owner, salon_id)
+    _check_owner_salon_mutable(pre_salon)
+    updates = _validate_owner_salon_updates(pre_salon, data)
+
+    has_cert_update = (
+        data.get("registration_certificate") is not None
+        or "registration_certificate_url" in data
+    )
+    if has_cert_update:
+        resolved_cert = _resolve_media_url(
+            uploaded_file=data.get("registration_certificate"),
+            direct_url=data.get("registration_certificate_url"),
+            subdir="salons/certificates",
+            allowed_exts=CERT_ALLOWED_EXTS,
+            field_name="registration_certificate_url",
+            required=False,
+        )
+        if resolved_cert is not None:
+            updates["registration_certificate_url"] = resolved_cert
+
+    if data.get("cover_photo") is not None or "cover_photo_url" in data:
+        resolved_cover = _resolve_media_url(
+            uploaded_file=data.get("cover_photo"),
+            direct_url=data.get("cover_photo_url"),
+            subdir="salons/covers",
+            allowed_exts=IMAGE_ALLOWED_EXTS,
+            field_name="cover_photo_url",
+            required=False,
+        )
+        if resolved_cover is not None:
+            updates["cover_photo_url"] = resolved_cover
+
     with transaction.atomic():
         salon = (
             Salon.objects.select_for_update(of=("self",))
@@ -638,80 +717,20 @@ def update_owner_salon(owner: User, salon_id: int, data: Mapping[str, Any]) -> S
             raise NotFound("Salon not found.")
         if salon.owner_id != owner.id:
             raise ForbiddenActionError("You do not have permission to manage this salon.")
-        if salon.status in (Salon.Status.REJECTED, Salon.Status.SUSPENDED):
-            raise ForbiddenActionError(
-                f"Cannot modify a salon in {salon.status} status."
-            )
+        _check_owner_salon_mutable(salon)
+
+        if "tax_id" in updates:
+            if (
+                Salon.objects.exclude(pk=salon.pk)
+                .filter(tax_id__iexact=updates["tax_id"])
+                .exists()
+            ):
+                raise BusinessRuleError({"tax_id": "A salon with this tax_id already exists."})
 
         update_fields: list[str] = []
-        for text_field in ("name", "address", "city", "phone", "email"):
-            if text_field in data:
-                val = (data.get(text_field) or "").strip()
-                if not val:
-                    raise BusinessRuleError({text_field: f"{text_field} cannot be blank."})
-                setattr(salon, text_field, val.lower() if text_field == "email" else val)
-                update_fields.append(text_field)
-
-        if "description" in data:
-            salon.description = (data.get("description") or "").strip()
-            update_fields.append("description")
-
-        if "gender_type" in data:
-            gender_val = (data.get("gender_type") or "").strip().upper()
-            if gender_val not in Salon.GenderType.values:
-                raise BusinessRuleError(
-                    {"gender_type": f"gender_type must be one of {list(Salon.GenderType.values)}."}
-                )
-            salon.gender_type = gender_val
-            update_fields.append("gender_type")
-
-        if "latitude" in data or "longitude" in data:
-            lat, lng = _validate_coordinates(
-                data.get("latitude", salon.latitude),
-                data.get("longitude", salon.longitude),
-            )
-            salon.latitude = lat
-            salon.longitude = lng
-            update_fields.extend(["latitude", "longitude"])
-
-        if "tax_id" in data:
-            new_tax_id = (data.get("tax_id") or "").strip()
-            if not new_tax_id:
-                raise BusinessRuleError({"tax_id": "tax_id cannot be blank."})
-            if Salon.objects.exclude(pk=salon.pk).filter(tax_id__iexact=new_tax_id).exists():
-                raise BusinessRuleError({"tax_id": "A salon with this tax_id already exists."})
-            salon.tax_id = new_tax_id
-            update_fields.append("tax_id")
-
-        has_cert_update = (
-            data.get("registration_certificate") is not None
-            or "registration_certificate_url" in data
-        )
-        if has_cert_update:
-            resolved_cert = _resolve_media_url(
-                uploaded_file=data.get("registration_certificate"),
-                direct_url=data.get("registration_certificate_url"),
-                subdir="salons/certificates",
-                allowed_exts=CERT_ALLOWED_EXTS,
-                field_name="registration_certificate_url",
-                required=False,
-            )
-            if resolved_cert is not None:
-                salon.registration_certificate_url = resolved_cert
-                update_fields.append("registration_certificate_url")
-
-        if data.get("cover_photo") is not None or "cover_photo_url" in data:
-            resolved_cover = _resolve_media_url(
-                uploaded_file=data.get("cover_photo"),
-                direct_url=data.get("cover_photo_url"),
-                subdir="salons/covers",
-                allowed_exts=IMAGE_ALLOWED_EXTS,
-                field_name="cover_photo_url",
-                required=False,
-            )
-            if resolved_cover is not None:
-                salon.cover_photo_url = resolved_cover
-                update_fields.append("cover_photo_url")
+        for field_name, field_value in updates.items():
+            setattr(salon, field_name, field_value)
+            update_fields.append(field_name)
 
         if salon.status == Salon.Status.CHANGES_REQUESTED:
             salon.status = Salon.Status.PENDING
@@ -719,7 +738,7 @@ def update_owner_salon(owner: User, salon_id: int, data: Mapping[str, Any]) -> S
 
         if update_fields:
             try:
-                salon.save(update_fields=list(dict.fromkeys(update_fields)))
+                salon.save(update_fields=update_fields)
             except IntegrityError as exc:
                 raise BusinessRuleError(
                     {"tax_id": "A salon with this tax_id already exists."}
@@ -1036,13 +1055,17 @@ def add_owner_staff(owner: User, salon_id: int, data: Mapping[str, Any]) -> Staf
                 "and password to create a new staff user."
             )
 
-        staff_profile = StaffProfile.objects.create(
-            user=target_user,
-            salon=salon,
-            specialization=(data.get("specialization") or "").strip(),
-            bio=(data.get("bio") or "").strip(),
-            is_active=bool(data.get("is_active", True)),
-        )
+        try:
+            with transaction.atomic():
+                staff_profile = StaffProfile.objects.create(
+                    user=target_user,
+                    salon=salon,
+                    specialization=(data.get("specialization") or "").strip(),
+                    bio=(data.get("bio") or "").strip(),
+                    is_active=bool(data.get("is_active", True)),
+                )
+        except IntegrityError as exc:
+            raise ConflictError("This user already has a staff profile.") from exc
         if unique_service_ids:
             _sync_staff_services(staff_profile, unique_service_ids)
 

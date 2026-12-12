@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, connection
 from django.utils import timezone
 from rest_framework import status
 
@@ -15,6 +16,7 @@ from bookings.services import (
     settle_in_salon_payment,
     update_appointment_status,
 )
+from config.storage import save_uploaded_media as real_save_uploaded_media
 from salons.models import (
     Salon,
     SalonOperatingHour,
@@ -1620,3 +1622,103 @@ def test_portals_edge_cases_lists_validation_and_404s(auth_client, tmp_path, set
     assert s1_client.delete("/api/staff/shifts/999999/").status_code == 404
     assert s1_client.delete("/api/staff/time-off/999999/").status_code == 404
     assert s1_client.delete("/api/staff/portfolio-photos/999999/").status_code == 404
+
+
+@pytest.mark.django_db
+def test_add_owner_staff_integrity_error_race_returns_409(auth_client):
+    fx = _setup_portal_fixture("stfrace")
+    own_client = auth_client(fx["owner"])
+    free_staff = _make_user(
+        email="stfrace-free@bookmylook.az",
+        phone="+994508881122",
+        full_name="Concurrent Staff",
+        role=User.Role.STAFF,
+    )
+
+    with patch.object(
+        StaffProfile.objects,
+        "create",
+        side_effect=IntegrityError("duplicate key value violates unique constraint"),
+    ):
+        resp = own_client.post(
+            f"/api/owner/salons/{fx['salon'].id}/staff/",
+            {"user_id": free_staff.id, "specialization": "Stylist"},
+            format="json",
+        )
+
+    assert resp.status_code == status.HTTP_409_CONFLICT
+    assert resp.data["detail"] == "This user already has a staff profile."
+    assert not StaffProfile.objects.filter(user=free_staff).exists()
+
+
+@pytest.mark.django_db
+def test_update_owner_salon_rejects_locked_status_and_uploads_before_lock(
+    auth_client, tmp_path, settings
+):
+    settings.STORAGES = LOCAL_STORAGES
+    settings.MEDIA_ROOT = tmp_path
+    settings.MEDIA_URL = "/media/"
+
+    fx = _setup_portal_fixture("updlck")
+    salon = fx["salon"]
+    own_client = auth_client(fx["owner"])
+
+    # REJECTED / SUSPENDED must return 403 without invoking save_uploaded_media
+    for locked_status in (Salon.Status.REJECTED, Salon.Status.SUSPENDED):
+        salon.status = locked_status
+        salon.save(update_fields=["status"])
+        cover = SimpleUploadedFile("cover.png", b"\x89PNG\r\n\x1a\n", content_type="image/png")
+        cert = SimpleUploadedFile("cert.pdf", b"%PDF-1.4 cert", content_type="application/pdf")
+        with patch("salons.services.save_uploaded_media") as mock_upload:
+            resp = own_client.patch(
+                f"/api/owner/salons/{salon.id}/",
+                {"cover_photo": cover, "registration_certificate": cert},
+                format="multipart",
+            )
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        mock_upload.assert_not_called()
+
+    # Invalid tax_id / scalar validation must also reject before uploading media
+    salon.status = Salon.Status.APPROVED
+    salon.save(update_fields=["status"])
+    bad_tax_cover = SimpleUploadedFile("cover2.png", b"\x89PNG\r\n\x1a\n", content_type="image/png")
+    with patch("salons.services.save_uploaded_media") as mock_upload:
+        resp_dup = own_client.patch(
+            f"/api/owner/salons/{salon.id}/",
+            {"tax_id": fx["other_salon"].tax_id, "cover_photo": bad_tax_cover},
+            format="multipart",
+        )
+    assert resp_dup.status_code == status.HTTP_400_BAD_REQUEST
+    mock_upload.assert_not_called()
+
+    # Valid upload must execute save_uploaded_media outside/before select_for_update lock
+    baseline_savepoints = len(connection.savepoint_ids)
+    events: list[tuple[str, int]] = []
+    orig_select_for_update = Salon.objects.select_for_update
+
+    def tracked_upload(*args, **kwargs):
+        events.append(("save_uploaded_media", len(connection.savepoint_ids)))
+        return real_save_uploaded_media(*args, **kwargs)
+
+    def tracked_select_for_update(*args, **kwargs):
+        events.append(("select_for_update", len(connection.savepoint_ids)))
+        return orig_select_for_update(*args, **kwargs)
+
+    good_cover = SimpleUploadedFile("ok.png", b"\x89PNG\r\n\x1a\n", content_type="image/png")
+    with (
+        patch("salons.services.save_uploaded_media", side_effect=tracked_upload),
+        patch.object(Salon.objects, "select_for_update", side_effect=tracked_select_for_update),
+    ):
+        resp_ok = own_client.patch(
+            f"/api/owner/salons/{salon.id}/",
+            {"name": "Unlocked Upload Salon", "cover_photo": good_cover},
+            format="multipart",
+        )
+
+    assert resp_ok.status_code == status.HTTP_200_OK
+    assert resp_ok.data["name"] == "Unlocked Upload Salon"
+    assert resp_ok.data["cover_photo_url"].startswith("/media/")
+    assert events == [
+        ("save_uploaded_media", baseline_savepoints),
+        ("select_for_update", baseline_savepoints + 1),
+    ]
