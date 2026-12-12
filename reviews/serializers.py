@@ -53,7 +53,9 @@ class ReviewCreateSerializer(serializers.Serializer):
 
     appointment_id = serializers.IntegerField(min_value=1)
     rating = serializers.IntegerField(min_value=1, max_value=5)
-    comment = serializers.CharField(required=False, allow_blank=True, default="")
+    comment = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, default=""
+    )
     review_photos = serializers.ListField(
         child=serializers.FileField(),
         required=False,

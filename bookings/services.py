@@ -819,7 +819,7 @@ def update_appointment_status(
     appointment_id: int,
     new_status: str,
 ) -> Appointment:
-    """Transition appointment status by salon STAFF/OWNER and emit `_notify_status_changed`."""
+    """Transition appointment status by salon STAFF/OWNER and emit commit notification."""
     normalized_status = (new_status or "").strip().upper()
     if normalized_status not in Appointment.Status.values:
         raise BusinessRuleError(
@@ -855,7 +855,12 @@ def update_appointment_status(
             update_fields.append("cancelled_at")
         appointment.save(update_fields=update_fields)
         appt_id = appointment.id
-        transaction.on_commit(lambda: _notify_status_changed(appt_id))
+        notify_fn = (
+            _notify_booking_cancelled
+            if normalized_status == Appointment.Status.CANCELLED
+            else _notify_status_changed
+        )
+        transaction.on_commit(lambda: notify_fn(appt_id))
 
     return _load_appointment_for_response(appt_id)
 
