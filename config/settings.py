@@ -121,11 +121,19 @@ CORS_ALLOWED_ORIGINS = [
     for origin in os.getenv("CORS_ALLOWED_ORIGINS", _default_cors_origins).split(",")
     if origin.strip()
 ]
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^exp://.*$",
-    r"^http://192\.168\.\d+\.\d+(:\d+)?$",
-    r"^http://10\.\d+\.\d+\.\d+(:\d+)?$",
+_env_cors_regexes = [
+    regex.strip()
+    for regex in os.getenv("CORS_ALLOWED_ORIGIN_REGEXES", "").split(",")
+    if regex.strip()
 ]
+if DEBUG:
+    CORS_ALLOWED_ORIGIN_REGEXES = _env_cors_regexes or [
+        r"^exp://.*$",
+        r"^http://192\.168\.\d+\.\d+(:\d+)?$",
+        r"^http://10\.\d+\.\d+\.\d+(:\d+)?$",
+    ]
+else:
+    CORS_ALLOWED_ORIGIN_REGEXES = _env_cors_regexes
 CORS_ALLOW_CREDENTIALS = True
 
 REST_FRAMEWORK = {
