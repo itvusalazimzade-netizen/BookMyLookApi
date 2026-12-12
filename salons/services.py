@@ -16,6 +16,7 @@ from accounts.services import create_staff_user
 from bookings.models import Appointment, AppointmentService, InSalonPayment
 from config.exceptions import BusinessRuleError, ConflictError, ForbiddenActionError
 from config.storage import save_uploaded_media
+from reviews.models import Review, ReviewPhoto
 from salons.models import (
     Favorite,
     Salon,
@@ -232,7 +233,7 @@ def get_public_salon_detail(salon_id: int) -> Salon:
             ),
             Prefetch(
                 "staff_profiles",
-                queryset=StaffProfile.objects.filter(is_active=True)
+                queryset=StaffProfile.objects.filter(is_active=True, user__is_active=True)
                 .select_related("user")
                 .prefetch_related(
                     Prefetch(
@@ -246,6 +247,13 @@ def get_public_salon_detail(salon_id: int) -> Salon:
                 )
                 .order_by("id"),
                 to_attr="active_staff_profiles",
+            ),
+            Prefetch(
+                "reviews",
+                queryset=Review.objects.select_related("customer", "staff__user")
+                .prefetch_related(Prefetch("photos", queryset=ReviewPhoto.objects.order_by("id")))
+                .order_by("-created_at", "-id"),
+                to_attr="ordered_reviews",
             ),
         )
         .filter(pk=salon_id)

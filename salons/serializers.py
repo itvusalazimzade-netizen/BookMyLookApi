@@ -1,6 +1,9 @@
+from django.db.models import Prefetch
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from reviews.models import ReviewPhoto
+from reviews.serializers import ReviewSerializer
 from salons.models import (
     Favorite,
     Salon,
@@ -180,32 +183,31 @@ class SalonDetailSerializer(serializers.ModelSerializer):
         staff = getattr(obj, "active_staff_profiles", None)
         if staff is None:
             staff = (
-                obj.staff_profiles.filter(is_active=True)
+                obj.staff_profiles.filter(is_active=True, user__is_active=True)
                 .select_related("user")
                 .prefetch_related("portfolio_photos", "staff_services__service")
                 .order_by("id")
             )
         return PublicStaffProfileSerializer(staff, many=True).data
 
-    @extend_schema_field(serializers.ListField(child=serializers.DictField()))
+    @extend_schema_field(ReviewSerializer(many=True))
     def get_reviews(self, obj: Salon) -> list[dict]:
-        if not hasattr(obj, "reviews"):
-            return []
-        return list(
-            obj.reviews.order_by("-created_at").values(
-                "id",
-                "rating",
-                "comment",
-                "created_at",
-                "customer_id",
-                "staff_id",
-            )[:10]
-        )
+        ordered = getattr(obj, "ordered_reviews", None)
+        if ordered is None:
+            ordered = (
+                obj.reviews.select_related("customer", "staff__user")
+                .prefetch_related(Prefetch("photos", queryset=ReviewPhoto.objects.order_by("id")))
+                .order_by("-created_at", "-id")[:10]
+            )
+        else:
+            ordered = ordered[:10]
+        return ReviewSerializer(ordered, many=True).data
 
     @extend_schema_field(serializers.IntegerField())
     def get_review_count(self, obj: Salon) -> int:
-        if not hasattr(obj, "reviews"):
-            return 0
+        ordered = getattr(obj, "ordered_reviews", None)
+        if ordered is not None:
+            return len(ordered)
         return obj.reviews.count()
 
 
