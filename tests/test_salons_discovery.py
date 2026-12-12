@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 from django.contrib import admin
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status
 
@@ -22,6 +22,7 @@ from salons.models import (
     StaffShift,
     StaffTimeOff,
 )
+from salons.serializers import SalonDetailSerializer
 from salons.services import (
     get_public_salon_detail,
     haversine_km,
@@ -140,21 +141,24 @@ def test_salons_models_tables_constraints_and_admin_registration(client):
         is_closed=False,
     )
     with pytest.raises(IntegrityError):
-        SalonOperatingHour.objects.create(
-            salon=salon,
-            day_of_week=0,
-            open_time=time(10, 0),
-            close_time=time(18, 0),
-            is_closed=False,
-        )
+        with transaction.atomic():
+            SalonOperatingHour.objects.create(
+                salon=salon,
+                day_of_week=0,
+                open_time=time(10, 0),
+                close_time=time(18, 0),
+                is_closed=False,
+            )
 
     StaffService.objects.create(staff=staff, service=svc)
     with pytest.raises(IntegrityError):
-        StaffService.objects.create(staff=staff, service=svc)
+        with transaction.atomic():
+            StaffService.objects.create(staff=staff, service=svc)
 
     Favorite.objects.create(customer=customer, salon=salon)
     with pytest.raises(IntegrityError):
-        Favorite.objects.create(customer=customer, salon=salon)
+        with transaction.atomic():
+            Favorite.objects.create(customer=customer, salon=salon)
 
     StaffShift.objects.create(
         staff=staff, day_of_week=0, start_time=time(9, 0), end_time=time(17, 0)
@@ -175,13 +179,16 @@ def test_salons_models_tables_constraints_and_admin_registration(client):
         password="Password123!",
     )
     client.force_login(admin_user)
-    assert client.get("/admin/salons/salon/").status_code == status.HTTP_200_OK
-    assert client.get("/admin/salons/servicecategory/").status_code == status.HTTP_200_OK
+    for model_cls in expected_tables:
+        changelist_url = f"/admin/salons/{model_cls._meta.model_name}/"
+        assert client.get(changelist_url).status_code == status.HTTP_200_OK
 
 
 @pytest.mark.django_db
 def test_categories_endpoint_returns_only_active_categories(api_client):
-    active_hair = ServiceCategory.objects.create(name="Hair", description="Hair care", is_active=True)
+    active_hair = ServiceCategory.objects.create(
+        name="Hair", description="Hair care", is_active=True
+    )
     active_nails = ServiceCategory.objects.create(
         name="Nails", description="Nail care", is_active=True
     )
@@ -209,7 +216,9 @@ def test_public_salons_returns_only_approved_with_active_owner(api_client):
     approved = _make_salon(
         owner=active_owner, name="Visible Approved", tax_id="TAX-VIS-1", salon_status="APPROVED"
     )
-    _make_salon(owner=active_owner, name="Pending Salon", tax_id="TAX-PEN-1", salon_status="PENDING")
+    _make_salon(
+        owner=active_owner, name="Pending Salon", tax_id="TAX-PEN-1", salon_status="PENDING"
+    )
     _make_salon(
         owner=active_owner, name="Rejected Salon", tax_id="TAX-REJ-1", salon_status="REJECTED"
     )
@@ -274,10 +283,18 @@ def test_public_salons_filters_search_city_gender_category_rating_price(api_clie
 
     # s1 has 15 AZN and 100 AZN active services (nothing in [30, 40])
     Service.objects.create(
-        salon=s1, category=hair_cat, name="Express Trim", price=Decimal("15.00"), duration_minutes=20
+        salon=s1,
+        category=hair_cat,
+        name="Express Trim",
+        price=Decimal("15.00"),
+        duration_minutes=20,
     )
     Service.objects.create(
-        salon=s1, category=beard_cat, name="VIP Royal Shave", price=Decimal("100.00"), duration_minutes=60
+        salon=s1,
+        category=beard_cat,
+        name="VIP Royal Shave",
+        price=Decimal("100.00"),
+        duration_minutes=60,
     )
     # inactive service in [30, 40] should be ignored
     Service.objects.create(
@@ -334,11 +351,19 @@ def test_public_salons_filters_search_city_gender_category_rating_price(api_clie
     for bad_query in [
         "gender_type=INVALID",
         "category_id=abc",
+        "category_id=0",
         "min_rating=notanumber",
+        "min_rating=5.5",
         "min_price=abc",
         "max_price=-10",
     ]:
-        assert api_client.get(f"/api/salons/?{bad_query}").status_code == status.HTTP_400_BAD_REQUEST
+        bad_resp = api_client.get(f"/api/salons/?{bad_query}")
+        assert bad_resp.status_code == status.HTTP_400_BAD_REQUEST, bad_query
+
+    # Without lat/lng, distance_km is None
+    no_geo = api_client.get("/api/salons/")
+    assert no_geo.status_code == status.HTTP_200_OK
+    assert all(item["distance_km"] is None for item in no_geo.data["results"])
 
 
 def test_haversine_km_handles_identical_and_antipodal_coords():
@@ -536,6 +561,12 @@ def test_public_salon_detail_404_and_nested_payload(api_client):
     detail_obj = get_public_salon_detail(approved.id)
     assert detail_obj.id == approved.id
 
+    # Direct serializer call without custom prefetch attributes still filters active records
+    raw_salon = Salon.objects.get(pk=approved.id)
+    raw_data = SalonDetailSerializer(raw_salon).data
+    assert [s["name"] for s in raw_data["services"]] == ["Hot Towel Shave"]
+    assert len(raw_data["staff_profiles"]) == 1
+
 
 @pytest.mark.django_db
 def test_favorites_auth_rbac_idempotent_add_scoped_list_and_delete(api_client, auth_client):
@@ -577,7 +608,10 @@ def test_favorites_auth_rbac_idempotent_add_scoped_list_and_delete(api_client, a
             client.post("/api/favorites/", {"salon_id": approved.id}, format="json").status_code
             == status.HTTP_403_FORBIDDEN
         )
-        assert client.delete(f"/api/favorites/{approved.id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert (
+            client.delete(f"/api/favorites/{approved.id}/").status_code
+            == status.HTTP_403_FORBIDDEN
+        )
 
     c1_client = auth_client(customer1)
     c2_client = auth_client(customer2)
@@ -591,7 +625,10 @@ def test_favorites_auth_rbac_idempotent_add_scoped_list_and_delete(api_client, a
         c1_client.post("/api/favorites/", {"salon_id": 999999}, format="json").status_code
         == status.HTTP_404_NOT_FOUND
     )
-    assert c1_client.post("/api/favorites/", {}, format="json").status_code == status.HTTP_400_BAD_REQUEST
+    assert (
+        c1_client.post("/api/favorites/", {}, format="json").status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
 
     # Idempotent POST
     first = c1_client.post("/api/favorites/", {"salon_id": approved.id}, format="json")
@@ -612,7 +649,10 @@ def test_favorites_auth_rbac_idempotent_add_scoped_list_and_delete(api_client, a
     assert c2_list.data["results"] == []
 
     # Customer 2 cannot delete Customer 1's favorite -> 404
-    assert c2_client.delete(f"/api/favorites/{approved.id}/").status_code == status.HTTP_404_NOT_FOUND
+    assert (
+        c2_client.delete(f"/api/favorites/{approved.id}/").status_code
+        == status.HTTP_404_NOT_FOUND
+    )
     assert Favorite.objects.filter(customer=customer1, salon=approved).exists() is True
 
     # Customer 1 deletes -> 204; second delete -> 404
@@ -621,7 +661,10 @@ def test_favorites_auth_rbac_idempotent_add_scoped_list_and_delete(api_client, a
         == status.HTTP_204_NO_CONTENT
     )
     assert Favorite.objects.filter(customer=customer1, salon=approved).exists() is False
-    assert c1_client.delete(f"/api/favorites/{approved.id}/").status_code == status.HTTP_404_NOT_FOUND
+    assert (
+        c1_client.delete(f"/api/favorites/{approved.id}/").status_code
+        == status.HTTP_404_NOT_FOUND
+    )
 
     # toggle_favorite service contract
     fav_obj, created = toggle_favorite(customer1, approved.id)
