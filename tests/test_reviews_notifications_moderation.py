@@ -1143,7 +1143,7 @@ def test_notifications_app_ready_scheduler_runtime_gating(monkeypatch, settings)
         mock_start.assert_not_called()
 
         # 5. Invoked via manage.py runserver reloader parent (no RUN_MAIN / --noreload) -> skipped
-        monkeypatch.setattr(sys, "argv", [r"C:\app\manage.py", "runserver"])
+        monkeypatch.setattr(sys, "argv", ["/app/manage.py", "runserver"])
         notif_config.ready()
         mock_start.assert_not_called()
 
