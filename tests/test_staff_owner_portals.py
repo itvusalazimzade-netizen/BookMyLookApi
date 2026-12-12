@@ -1722,3 +1722,230 @@ def test_update_owner_salon_rejects_locked_status_and_uploads_before_lock(
         ("save_uploaded_media", baseline_savepoints),
         ("select_for_update", baseline_savepoints + 1),
     ]
+
+
+@pytest.mark.django_db
+def test_owner_staff_link_by_email_with_blank_optional_user_fields(auth_client):
+    fx = _setup_portal_fixture("lnkblk")
+    salon = fx["salon"]
+    own_client = auth_client(fx["owner"])
+
+    existing_staff = _make_user(
+        email="lnkblk-existing@bookmylook.az",
+        phone="+994507710011",
+        full_name="Existing Staff One",
+        role=User.Role.STAFF,
+    )
+    resp = own_client.post(
+        f"/api/owner/salons/{salon.id}/staff/",
+        {
+            "email": existing_staff.email,
+            "full_name": "",
+            "phone": "",
+            "password": "",
+            "specialization": "Barber",
+        },
+        format="json",
+    )
+    assert resp.status_code == status.HTTP_201_CREATED
+    assert resp.data["user_id"] == existing_staff.id
+    assert resp.data["specialization"] == "Barber"
+
+    # Whitespace-only or null create fields also fall through to email lookup
+    existing_staff_2 = _make_user(
+        email="lnkblk-existing2@bookmylook.az",
+        phone="+994507710022",
+        full_name="Existing Staff Two",
+        role=User.Role.STAFF,
+    )
+    resp_ws = own_client.post(
+        f"/api/owner/salons/{salon.id}/staff/",
+        {
+            "email": existing_staff_2.email,
+            "full_name": "   ",
+            "phone": "  ",
+            "password": "",
+            "specialization": "Stylist",
+        },
+        format="json",
+    )
+    assert resp_ws.status_code == status.HTTP_201_CREATED
+    assert resp_ws.data["user_id"] == existing_staff_2.id
+
+    existing_staff_3 = _make_user(
+        email="lnkblk-existing3@bookmylook.az",
+        phone="+994507710033",
+        full_name="Existing Staff Three",
+        role=User.Role.STAFF,
+    )
+    resp_null = own_client.post(
+        f"/api/owner/salons/{salon.id}/staff/",
+        {
+            "email": existing_staff_3.email,
+            "full_name": None,
+            "phone": None,
+            "password": None,
+            "specialization": "Colorist",
+        },
+        format="json",
+    )
+    assert resp_null.status_code == status.HTTP_201_CREATED
+    assert resp_null.data["user_id"] == existing_staff_3.id
+
+    # Non-blank partial creation payload still validates missing fields with 400
+    partial_resp = own_client.post(
+        f"/api/owner/salons/{salon.id}/staff/",
+        {
+            "email": "lnkblk-partial@bookmylook.az",
+            "full_name": "Partial Staff",
+            "phone": "",
+            "password": "",
+        },
+        format="json",
+    )
+    assert partial_resp.status_code == status.HTTP_400_BAD_REQUEST
+
+
+@pytest.mark.django_db
+def test_portal_optional_text_fields_accept_null_json_values(
+    auth_client, tmp_path, settings
+):
+    settings.STORAGES = LOCAL_STORAGES
+    settings.MEDIA_ROOT = tmp_path
+    settings.MEDIA_URL = "/media/"
+
+    fx = _setup_portal_fixture("nlprt")
+    salon = fx["salon"]
+    own_client = auth_client(fx["owner"])
+    s1_client = auth_client(fx["staff_u1"])
+    d1 = timezone.now().astimezone(BAKU_TZ).date() + timedelta(days=3)
+
+    # StaffTimeOffCreateSerializer.reason = null
+    to_resp = s1_client.post(
+        "/api/staff/time-off/",
+        {
+            "start_datetime": _baku_dt(d1, 12, 0).isoformat(),
+            "end_datetime": _baku_dt(d1, 13, 0).isoformat(),
+            "type": "LUNCH",
+            "reason": None,
+        },
+        format="json",
+    )
+    assert to_resp.status_code == status.HTTP_201_CREATED
+    assert to_resp.data["reason"] == ""
+
+    # StaffPortfolioPhotoCreateSerializer.caption = null
+    port_resp = s1_client.post(
+        "/api/staff/portfolio-photos/",
+        {
+            "image_url": "https://cdn.example.com/portfolio/null-cap.jpg",
+            "caption": None,
+        },
+        format="json",
+    )
+    assert port_resp.status_code == status.HTTP_201_CREATED
+    assert port_resp.data["caption"] == ""
+
+    # StaffPortfolioPhotoCreateSerializer with image_url = null and no image -> 400 error
+    port_missing = s1_client.post(
+        "/api/staff/portfolio-photos/",
+        {"image_url": None, "caption": None},
+        format="json",
+    )
+    assert port_missing.status_code == status.HTTP_400_BAD_REQUEST
+    assert "image_url" in port_missing.data
+
+    # OwnerSalonWriteSerializer optional text/URL fields = null on POST and PATCH
+    new_salon = own_client.post(
+        "/api/owner/salons/",
+        {
+            "name": "Null Field Salon",
+            "description": None,
+            "gender_type": "UNISEX",
+            "address": "Nizami St 99",
+            "city": "Baku",
+            "latitude": "40.371200",
+            "longitude": "49.836400",
+            "phone": "+994124009988",
+            "email": "nullsalon@bookmylook.az",
+            "tax_id": "TAX-NLPRT-NEW",
+            "registration_certificate_url": None,
+            "cover_photo_url": None,
+        },
+        format="json",
+    )
+    assert new_salon.status_code == status.HTTP_201_CREATED
+    assert new_salon.data["description"] == ""
+    assert new_salon.data["registration_certificate_url"] == ""
+    assert new_salon.data["cover_photo_url"] == ""
+
+    patch_salon = own_client.patch(
+        f"/api/owner/salons/{new_salon.data['id']}/",
+        {
+            "description": None,
+            "registration_certificate_url": None,
+            "cover_photo_url": None,
+        },
+        format="json",
+    )
+    assert patch_salon.status_code == status.HTTP_200_OK
+    assert patch_salon.data["description"] == ""
+
+    # SalonPhotoUploadSerializer.image_url = null (without image -> 400 BusinessRuleError)
+    photo_missing = own_client.post(
+        f"/api/owner/salons/{salon.id}/photos/",
+        {"image_url": None},
+        format="json",
+    )
+    assert photo_missing.status_code == status.HTTP_400_BAD_REQUEST
+    assert "image_url" in photo_missing.data
+
+    # OwnerServiceWriteSerializer.description = null on POST and PATCH
+    svc_resp = own_client.post(
+        f"/api/owner/salons/{salon.id}/services/",
+        {
+            "category_id": fx["category"].id,
+            "name": "Null Desc Service",
+            "description": None,
+            "price": "50.00",
+            "duration_minutes": 45,
+        },
+        format="json",
+    )
+    assert svc_resp.status_code == status.HTTP_201_CREATED
+    assert svc_resp.data["description"] == ""
+
+    svc_patch = own_client.patch(
+        f"/api/owner/salons/{salon.id}/services/{svc_resp.data['id']}/",
+        {"description": None},
+        format="json",
+    )
+    assert svc_patch.status_code == status.HTTP_200_OK
+    assert svc_patch.data["description"] == ""
+
+    # OwnerStaffCreateSerializer & OwnerStaffUpdateSerializer specialization/bio = null
+    staff_resp = own_client.post(
+        f"/api/owner/salons/{salon.id}/staff/",
+        {
+            "full_name": "Null Bio Staff",
+            "email": "nlprt-staff@bookmylook.az",
+            "phone": "+994507720044",
+            "password": "Password123!",
+            "specialization": None,
+            "bio": None,
+        },
+        format="json",
+    )
+    assert staff_resp.status_code == status.HTTP_201_CREATED
+    assert staff_resp.data["specialization"] == ""
+    assert staff_resp.data["bio"] == ""
+
+    staff_patch = own_client.patch(
+        f"/api/owner/salons/{salon.id}/staff/{staff_resp.data['id']}/",
+        {"specialization": None, "bio": None},
+        format="json",
+    )
+    assert staff_patch.status_code == status.HTTP_200_OK
+    assert staff_patch.data["specialization"] == ""
+    assert staff_patch.data["bio"] == ""
+
