@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status
@@ -7,13 +7,17 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsCustomer
+from accounts.permissions import IsCustomer, IsStaffOrSalonOwner
 from bookings.serializers import (
     AppointmentCancelSerializer,
     AppointmentCreateSerializer,
     AppointmentRescheduleSerializer,
     AppointmentSerializer,
+    AppointmentStatusUpdateSerializer,
+    InSalonPaymentDetailSerializer,
+    InSalonPaymentSettleSerializer,
     SlotSerializer,
+    StaffScheduleAppointmentSerializer,
     VoucherSerializer,
 )
 from bookings.services import (
@@ -21,9 +25,12 @@ from bookings.services import (
     compute_available_slots,
     create_appointment,
     get_customer_appointment,
+    get_staff_schedule,
     get_voucher_data,
     list_customer_appointments,
     reschedule_appointment,
+    settle_in_salon_payment,
+    update_appointment_status,
 )
 from config.exceptions import BusinessRuleError
 
@@ -229,3 +236,101 @@ class AppointmentCancelView(GenericAPIView):
             cancellation_reason=serializer.validated_data.get("cancellation_reason") or "",
         )
         return Response(AppointmentSerializer(appointment).data, status=status.HTTP_200_OK)
+
+
+def _parse_optional_date(raw_value: str | None, param_name: str) -> date | None:
+    if raw_value is None or raw_value.strip() == "":
+        return None
+    try:
+        return datetime.strptime(raw_value.strip(), "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise BusinessRuleError(
+            {param_name: f"Invalid {param_name} format. Expected YYYY-MM-DD."}
+        ) from exc
+
+
+class StaffScheduleView(GenericAPIView):
+    """List appointments assigned to the authenticated user's active staff profile."""
+
+    permission_classes = (IsStaffOrSalonOwner,)
+    serializer_class = StaffScheduleAppointmentSerializer
+    filter_backends = ()
+
+    @extend_schema(
+        tags=["Staff Portal"],
+        parameters=[
+            OpenApiParameter(
+                name="from",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Inclusive start date filter (YYYY-MM-DD, Asia/Baku).",
+            ),
+            OpenApiParameter(
+                name="to",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Inclusive end date filter (YYYY-MM-DD, Asia/Baku).",
+            ),
+        ],
+        responses={200: StaffScheduleAppointmentSerializer(many=True)},
+    )
+    def get(self, request):
+        from_date = _parse_optional_date(request.query_params.get("from"), "from")
+        to_date = _parse_optional_date(request.query_params.get("to"), "to")
+        queryset = get_staff_schedule(request.user, from_date=from_date, to_date=to_date)
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            return self.get_paginated_response(
+                StaffScheduleAppointmentSerializer(page, many=True).data
+            )
+        return Response(
+            StaffScheduleAppointmentSerializer(queryset, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+@extend_schema(
+    tags=["Staff Portal"],
+    request=AppointmentStatusUpdateSerializer,
+    responses={200: AppointmentSerializer},
+)
+class StaffAppointmentStatusView(GenericAPIView):
+    """Update an appointment's status (callable by salon STAFF or OWNER)."""
+
+    permission_classes = (IsStaffOrSalonOwner,)
+    serializer_class = AppointmentStatusUpdateSerializer
+
+    def patch(self, request, appointment_id: int):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        appointment = update_appointment_status(
+            request.user,
+            appointment_id,
+            serializer.validated_data["status"],
+        )
+        return Response(AppointmentSerializer(appointment).data, status=status.HTTP_200_OK)
+
+
+@extend_schema(
+    tags=["Staff Portal"],
+    request=InSalonPaymentSettleSerializer,
+    responses={200: InSalonPaymentDetailSerializer},
+)
+class StaffAppointmentPaymentView(GenericAPIView):
+    """Settle an appointment's Pay-at-Salon payment (`UNPAID -> PAID`)."""
+
+    permission_classes = (IsStaffOrSalonOwner,)
+    serializer_class = InSalonPaymentSettleSerializer
+
+    def patch(self, request, appointment_id: int):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payment = settle_in_salon_payment(
+            request.user,
+            appointment_id,
+            serializer.validated_data["method"],
+            serializer.validated_data["status"],
+        )
+        return Response(InSalonPaymentDetailSerializer(payment).data, status=status.HTTP_200_OK)

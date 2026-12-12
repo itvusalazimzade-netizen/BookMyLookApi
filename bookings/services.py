@@ -1,5 +1,5 @@
 import secrets
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,7 @@ from salons.models import (
     StaffShift,
     StaffTimeOff,
 )
+from salons.services import get_active_staff_profile_for_user
 
 BAKU_TZ = ZoneInfo("Asia/Baku")
 SLOT_STEP_MINUTES = 15
@@ -33,6 +34,26 @@ ACTIVE_APPOINTMENT_STATUSES = (
 EDITABLE_APPOINTMENT_STATUSES = (
     Appointment.Status.PENDING,
     Appointment.Status.CONFIRMED,
+)
+ALLOWED_STATUS_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    Appointment.Status.PENDING: (
+        Appointment.Status.CONFIRMED,
+        Appointment.Status.CANCELLED,
+    ),
+    Appointment.Status.CONFIRMED: (
+        Appointment.Status.IN_PROGRESS,
+        Appointment.Status.COMPLETED,
+        Appointment.Status.NO_SHOW,
+    ),
+    Appointment.Status.IN_PROGRESS: (
+        Appointment.Status.COMPLETED,
+        Appointment.Status.NO_SHOW,
+    ),
+}
+PAYMENT_SETTLEMENT_ALLOWED_STATUSES = (
+    Appointment.Status.CONFIRMED,
+    Appointment.Status.IN_PROGRESS,
+    Appointment.Status.COMPLETED,
 )
 
 
@@ -290,7 +311,7 @@ def _assert_customer_can_modify_appointment(
 
 def _load_appointment_for_response(appointment_id: int) -> Appointment:
     return (
-        Appointment.objects.select_related("salon", "staff__user", "payment")
+        Appointment.objects.select_related("customer", "salon", "staff__user", "payment")
         .prefetch_related("appointment_services__service")
         .get(pk=appointment_id)
     )
@@ -736,3 +757,151 @@ def get_voucher_data(user: User, appointment_id: int) -> dict:
             else None
         ),
     }
+
+
+def _assert_salon_staff_or_owner(actor: User, appointment: Appointment) -> None:
+    """Allow the salon's OWNER or an active STAFF member of `appointment.salon` (403 otherwise)."""
+    if actor.role == User.Role.OWNER and appointment.salon.owner_id == actor.id:
+        return
+    if actor.role in (User.Role.STAFF, User.Role.OWNER):
+        is_salon_staff = StaffProfile.objects.filter(
+            user=actor,
+            salon_id=appointment.salon_id,
+            is_active=True,
+            user__is_active=True,
+        ).exists()
+        if is_salon_staff:
+            return
+    raise ForbiddenActionError(
+        "You do not have permission to manage appointments for this salon."
+    )
+
+
+def get_staff_schedule(
+    actor: User,
+    from_date: date | None = None,
+    to_date: date | None = None,
+) -> QuerySet[Appointment]:
+    """Return appointments assigned to `actor`'s active `StaffProfile`, filtered by Baku dates."""
+    staff_profile = get_active_staff_profile_for_user(actor)
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise BusinessRuleError({"to": "to date must be on or after from date."})
+
+    qs = (
+        Appointment.objects.select_related("customer", "salon", "staff__user", "payment")
+        .prefetch_related("appointment_services__service")
+        .filter(staff=staff_profile)
+    )
+    if from_date is not None:
+        qs = qs.filter(
+            start_datetime__gte=datetime.combine(from_date, time.min, tzinfo=BAKU_TZ)
+        )
+    if to_date is not None:
+        qs = qs.filter(
+            start_datetime__lt=datetime.combine(
+                to_date + timedelta(days=1), time.min, tzinfo=BAKU_TZ
+            )
+        )
+    return qs.order_by("start_datetime", "id")
+
+
+def update_appointment_status(
+    actor: User,
+    appointment_id: int,
+    new_status: str,
+) -> Appointment:
+    """Transition appointment status by salon STAFF/OWNER and emit `_notify_status_changed`."""
+    normalized_status = (new_status or "").strip().upper()
+    if normalized_status not in Appointment.Status.values:
+        raise BusinessRuleError(
+            {"status": f"status must be one of {list(Appointment.Status.values)}."}
+        )
+
+    with transaction.atomic():
+        appointment = (
+            Appointment.objects.select_for_update(of=("self",))
+            .select_related("salon")
+            .filter(pk=appointment_id)
+            .first()
+        )
+        if appointment is None:
+            raise NotFound("Appointment not found.")
+        _assert_salon_staff_or_owner(actor, appointment)
+
+        allowed_targets = ALLOWED_STATUS_TRANSITIONS.get(appointment.status, ())
+        if normalized_status not in allowed_targets:
+            raise BusinessRuleError(
+                {
+                    "status": (
+                        f"Cannot transition appointment from {appointment.status} "
+                        f"to {normalized_status}."
+                    )
+                }
+            )
+
+        appointment.status = normalized_status
+        update_fields = ["status", "updated_at"]
+        if normalized_status == Appointment.Status.CANCELLED:
+            appointment.cancelled_at = timezone.now()
+            update_fields.append("cancelled_at")
+        appointment.save(update_fields=update_fields)
+        appt_id = appointment.id
+        transaction.on_commit(lambda: _notify_status_changed(appt_id))
+
+    return _load_appointment_for_response(appt_id)
+
+
+def settle_in_salon_payment(
+    actor: User,
+    appointment_id: int,
+    method: str,
+    payment_status: str,
+) -> InSalonPayment:
+    """Settle Pay-at-Salon payment (`UNPAID -> PAID`) for CONFIRMED/IN_PROGRESS/COMPLETED."""
+    normalized_method = (method or "").strip().upper()
+    if normalized_method not in InSalonPayment.Method.values:
+        raise BusinessRuleError(
+            {"method": f"method must be one of {list(InSalonPayment.Method.values)}."}
+        )
+    normalized_status = (payment_status or "").strip().upper()
+    if normalized_status != InSalonPayment.Status.PAID:
+        raise BusinessRuleError({"status": "Payment status must be PAID."})
+
+    with transaction.atomic():
+        appointment = (
+            Appointment.objects.select_for_update(of=("self",))
+            .select_related("salon")
+            .filter(pk=appointment_id)
+            .first()
+        )
+        if appointment is None:
+            raise NotFound("Appointment not found.")
+        _assert_salon_staff_or_owner(actor, appointment)
+
+        if appointment.status not in PAYMENT_SETTLEMENT_ALLOWED_STATUSES:
+            raise BusinessRuleError(
+                {
+                    "status": (
+                        f"Cannot settle payment for appointment with status {appointment.status}."
+                    )
+                }
+            )
+
+        payment = (
+            InSalonPayment.objects.select_for_update(of=("self",))
+            .filter(appointment=appointment)
+            .first()
+        )
+        if payment is None:
+            payment = InSalonPayment(
+                appointment=appointment,
+                amount=appointment.estimated_total_price,
+            )
+        elif payment.status == InSalonPayment.Status.PAID:
+            raise BusinessRuleError({"status": "Payment has already been marked as PAID."})
+
+        payment.method = normalized_method
+        payment.status = InSalonPayment.Status.PAID
+        payment.paid_at = timezone.now()
+        payment.save()
+        return payment
