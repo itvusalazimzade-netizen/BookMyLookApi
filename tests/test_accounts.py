@@ -341,21 +341,10 @@ def test_me_requires_auth_and_allows_profile_update_without_role_mutation(api_cl
         format="json",
         **headers,
     )
-    assert patch_resp.status_code in (status.HTTP_200_OK, status.HTTP_400_BAD_REQUEST)
+    assert patch_resp.status_code == status.HTTP_200_OK
     user.refresh_from_db()
     assert user.role == User.Role.CUSTOMER
     assert user.is_active is True
-
-    if patch_resp.status_code == status.HTTP_400_BAD_REQUEST:
-        clean_patch = api_client.patch(
-            "/api/auth/me/",
-            {"full_name": "Updated Name", "phone": "+994505553344"},
-            format="json",
-            **headers,
-        )
-        assert clean_patch.status_code == status.HTTP_200_OK
-        user.refresh_from_db()
-
     assert user.full_name == "Updated Name"
     assert user.phone == "+994505553344"
 
@@ -533,3 +522,45 @@ def test_account_services_direct_contract():
 @override_settings(ROOT_URLCONF="config.urls")
 def test_auth_urls_mounted_under_api_auth(api_client):
     assert api_client.get("/api/auth/me/").status_code == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.django_db
+def test_register_rejects_weak_password(api_client):
+    response = api_client.post(
+        "/api/auth/register/",
+        {
+            "full_name": "Weak Pass",
+            "email": "weak@bookmylook.az",
+            "phone": "+994501239999",
+            "password": "123",
+        },
+        format="json",
+    )
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert User.objects.filter(email="weak@bookmylook.az").exists() is False
+
+
+@pytest.mark.django_db
+def test_admin_user_changelist_and_password_hashing(client):
+    admin_user = User.objects.create_superuser(
+        email="super@bookmylook.az",
+        full_name="Super Admin",
+        phone="+994500001111",
+        password="Password123!",
+    )
+    client.force_login(admin_user)
+    changelist = client.get("/admin/accounts/user/")
+    assert changelist.status_code == status.HTTP_200_OK
+
+    user_admin = admin.site._registry[User]
+    new_user = User(
+        email="createdinadmin@bookmylook.az",
+        full_name="Admin Created",
+        phone="+994500001112",
+        role=User.Role.CUSTOMER,
+        password="Password123!",
+    )
+    user_admin.save_model(changelist.wsgi_request, new_user, form=None, change=False)
+    new_user.refresh_from_db()
+    assert "$2b$12$" in new_user.password
+    assert new_user.check_password("Password123!") is True
