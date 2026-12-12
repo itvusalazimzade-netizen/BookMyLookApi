@@ -6,6 +6,13 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from django.contrib import admin
+from django.db import IntegrityError, connections, transaction
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.test import APIClient
+
+from accounts.models import User
 from bookings.models import Appointment, AppointmentService, InSalonPayment
 from bookings.services import (
     cancel_appointment,
@@ -14,13 +21,6 @@ from bookings.services import (
     get_voucher_data,
     reschedule_appointment,
 )
-from django.contrib import admin
-from django.db import IntegrityError, connections, transaction
-from django.utils import timezone
-from rest_framework import status
-from rest_framework.test import APIClient
-
-from accounts.models import User
 from config.exceptions import BusinessRuleError, ConflictError, ForbiddenActionError
 from salons.models import (
     Salon,
@@ -1073,3 +1073,166 @@ def test_reschedule_and_cancel_policies_cutoffs_and_reassignment(auth_client):
             cancel_appointment(customer, blocked_appt.id, "Cannot cancel")
         with pytest.raises(BusinessRuleError):
             reschedule_appointment(customer, blocked_appt.id, _baku_dt(target_date, 16, 0))
+
+
+@pytest.mark.django_db
+def test_bookings_edge_cases_fixed_staff_reschedule_and_404s(api_client, auth_client):
+    data = _setup_booking_fixture("edg")
+    salon = data["salon"]
+    svc_cut = data["svc_cut"]
+    staff1 = data["staff1"]
+    staff2 = data["staff2"]
+    customer = data["customer"]
+    target_date = data["target_date"]
+    cust_client = auth_client(customer)
+
+    # Missing query params / non-positive staff_id on slots -> 400
+    assert (
+        api_client.get(f"/api/salons/{salon.id}/slots/").status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        api_client.get(
+            f"/api/salons/{salon.id}/slots/",
+            {"date": target_date.isoformat()},
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        api_client.get(
+            f"/api/salons/{salon.id}/slots/",
+            {"date": target_date.isoformat(), "service_ids": str(svc_cut.id), "staff_id": "0"},
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Nonexistent salon & suspended salon on booking -> 404 / 400
+    assert (
+        cust_client.post(
+            "/api/appointments/",
+            {
+                "salon_id": 999999,
+                "service_ids": [svc_cut.id],
+                "start_datetime": _baku_dt(target_date, 10, 0).isoformat(),
+            },
+            format="json",
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+    suspended_salon = _make_salon(
+        owner=data["owner"],
+        name="Suspended Studio",
+        tax_id="TAX-EDG-SUS",
+        salon_status=Salon.Status.SUSPENDED,
+    )
+    suspended_svc = Service.objects.create(
+        salon=suspended_salon,
+        category=data["category"],
+        name="Suspended Cut",
+        price=Decimal("20.00"),
+        duration_minutes=30,
+        is_active=True,
+    )
+    assert (
+        cust_client.post(
+            "/api/appointments/",
+            {
+                "salon_id": suspended_salon.id,
+                "service_ids": [suspended_svc.id],
+                "start_datetime": _baku_dt(target_date, 10, 0).isoformat(),
+            },
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Closed weekday & outside operating hours -> 400
+    closed_date = target_date + timedelta(days=2)
+    assert (
+        cust_client.post(
+            "/api/appointments/",
+            {
+                "salon_id": salon.id,
+                "service_ids": [svc_cut.id],
+                "start_datetime": _baku_dt(closed_date, 10, 0).isoformat(),
+            },
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        cust_client.post(
+            "/api/appointments/",
+            {
+                "salon_id": salon.id,
+                "service_ids": [svc_cut.id],
+                "start_datetime": _baku_dt(target_date, 20, 0).isoformat(),
+            },
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Fixed staff appointment reschedule: keeps fixed staff, conflicts if busy, switches on request
+    fixed_appt = create_appointment(
+        customer=customer,
+        salon_id=salon.id,
+        service_ids=[svc_cut.id],
+        start_datetime=datetime(
+            target_date.year, target_date.month, target_date.day, 10, 0
+        ),
+        staff_id=staff1.id,
+    )
+    assert fixed_appt.any_staff_requested is False
+    rescheduled_same = reschedule_appointment(
+        customer, fixed_appt.id, _baku_dt(target_date, 11, 0)
+    )
+    assert rescheduled_same.staff_id == staff1.id
+
+    Appointment.objects.create(
+        customer=data["other_customer"],
+        salon=salon,
+        staff=staff1,
+        confirmation_code="BML-EDG120",
+        start_datetime=_baku_dt(target_date, 12, 0),
+        end_datetime=_baku_dt(target_date, 12, 30),
+        status=Appointment.Status.CONFIRMED,
+        any_staff_requested=False,
+        total_duration_minutes=30,
+        estimated_total_price=Decimal("30.00"),
+    )
+    with pytest.raises(ConflictError):
+        reschedule_appointment(customer, fixed_appt.id, _baku_dt(target_date, 12, 0))
+
+    switched = cust_client.post(
+        f"/api/appointments/{fixed_appt.id}/reschedule/",
+        {
+            "start_datetime": _baku_dt(target_date, 12, 0).isoformat(),
+            "staff_id": staff2.id,
+        },
+        format="json",
+    )
+    assert switched.status_code == status.HTTP_200_OK
+    assert switched.data["staff_id"] == staff2.id
+    assert switched.data["any_staff_requested"] is False
+
+    # Missing appointment IDs -> 404 across detail, voucher, reschedule, cancel
+    for path, method in [
+        ("/api/appointments/999999/", "get"),
+        ("/api/appointments/999999/voucher/", "get"),
+        ("/api/appointments/999999/reschedule/", "post"),
+        ("/api/appointments/999999/cancel/", "post"),
+    ]:
+        if method == "get":
+            assert cust_client.get(path).status_code == status.HTTP_404_NOT_FOUND
+        else:
+            payload = (
+                {"new_start_datetime": _baku_dt(target_date, 16, 0).isoformat()}
+                if "reschedule" in path
+                else {"cancellation_reason": "Missing"}
+            )
+            assert (
+                cust_client.post(path, payload, format="json").status_code
+                == status.HTTP_404_NOT_FOUND
+            )
+
