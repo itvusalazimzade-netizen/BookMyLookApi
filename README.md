@@ -216,5 +216,5 @@ Running `python manage.py seed_data` is idempotent and ensures 6 service categor
 ## Deployment & CI
 
 - **GitHub Actions (`.github/workflows/ci.yml`):** Runs on `push` and `pull_request` to `main` using `postgres:15` and Python 3.12 (`ruff check .`, `manage.py check`, `manage.py makemigrations --check --dry-run`, `manage.py spectacular --validate --fail-on-warn`, and `pytest --cov=. --cov-fail-under=80 -v`).
-- **Render Blueprint (`render.yaml`):** Provisions a managed PostgreSQL 15 database and Python web service (`buildCommand` installs dependencies and runs `collectstatic`, `preDeployCommand` runs `migrate --noinput`, and `startCommand` launches `gunicorn config.wsgi --bind 0.0.0.0:$PORT`).
+- **Render Blueprint (`render.yaml`):** Provisions a free-tier managed PostgreSQL 15 database and Python web service (`buildCommand` installs dependencies and runs `collectstatic --noinput`, and `startCommand` runs `migrate --noinput` before launching `gunicorn config.wsgi --bind 0.0.0.0:$PORT`).
 - **Procfile (`Procfile`):** Defines `release: python manage.py migrate --noinput && python manage.py collectstatic --noinput` and `web: gunicorn config.wsgi --bind 0.0.0.0:$PORT` for PaaS deployments.
