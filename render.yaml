@@ -1,0 +1,40 @@
+databases:
+  - name: bookmylook-db
+    databaseName: bookmylook
+    user: bookmylook
+    postgresMajorVersion: "15"
+    plan: free
+
+services:
+  - type: web
+    name: bookmylook-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
+    preDeployCommand: python manage.py migrate --noinput
+    startCommand: gunicorn config.wsgi --bind 0.0.0.0:$PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.16"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bookmylook-db
+          property: connectionString
+      - key: DB_CONN_MAX_AGE
+        value: "60"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: ALLOWED_HOSTS
+        value: .onrender.com,localhost,127.0.0.1
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: CORS_ALLOWED_ORIGIN_REGEXES
+        sync: false
+      - key: CLOUDINARY_URL
+        sync: false
+      - key: EXPO_ACCESS_TOKEN
+        sync: false
+      - key: ENABLE_REMINDER_SCHEDULER
+        value: "False"
