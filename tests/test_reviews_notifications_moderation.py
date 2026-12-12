@@ -1,3 +1,4 @@
+import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -1110,3 +1111,54 @@ def test_reviews_notifications_moderation_edge_cases(
     assert admin_client.delete("/api/admin/categories/999999/").status_code == (
         status.HTTP_404_NOT_FOUND
     )
+
+
+def test_notifications_app_ready_scheduler_runtime_gating(monkeypatch, settings):
+    notif_config = apps.get_app_config("notifications")
+
+    with patch("notifications.scheduler.start_scheduler") as mock_start:
+        # 1. Disabled by default -> never starts
+        settings.ENABLE_REMINDER_SCHEDULER = False
+        notif_config.ready()
+        mock_start.assert_not_called()
+
+        # 2. Enabled, but running under pytest module -> never starts
+        settings.ENABLE_REMINDER_SCHEDULER = True
+        notif_config.ready()
+        mock_start.assert_not_called()
+
+        # Simulate non-pytest process by removing "pytest" from sys.modules during call
+        monkeypatch.delitem(sys.modules, "pytest", raising=False)
+        monkeypatch.delenv("RUN_MAIN", raising=False)
+
+        # 3. Invoked via pytest CLI -> never starts
+        monkeypatch.setattr(sys, "argv", ["pytest.exe", "-v"])
+        notif_config.ready()
+        mock_start.assert_not_called()
+
+        # 4. Invoked via manage.py CLI management commands -> never starts
+        for cmd in ("createsuperuser", "migrate", "dbshell", "seed_data", "send_due_reminders"):
+            monkeypatch.setattr(sys, "argv", ["manage.py", cmd])
+            notif_config.ready()
+        mock_start.assert_not_called()
+
+        # 5. Invoked via manage.py runserver reloader parent (no RUN_MAIN / --noreload) -> skipped
+        monkeypatch.setattr(sys, "argv", [r"C:\app\manage.py", "runserver"])
+        notif_config.ready()
+        mock_start.assert_not_called()
+
+        # 6. Invoked via manage.py runserver worker (RUN_MAIN=true) -> starts once
+        monkeypatch.setenv("RUN_MAIN", "true")
+        notif_config.ready()
+        assert mock_start.call_count == 1
+
+        # 7. Invoked via manage.py runserver --noreload -> starts
+        monkeypatch.delenv("RUN_MAIN", raising=False)
+        monkeypatch.setattr(sys, "argv", ["manage.py", "runserver", "--noreload"])
+        notif_config.ready()
+        assert mock_start.call_count == 2
+
+        # 8. Invoked via WSGI/ASGI server (e.g. gunicorn) -> starts
+        monkeypatch.setattr(sys, "argv", ["/usr/local/bin/gunicorn", "config.wsgi:application"])
+        notif_config.ready()
+        assert mock_start.call_count == 3
