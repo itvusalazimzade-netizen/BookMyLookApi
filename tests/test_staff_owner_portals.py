@@ -329,7 +329,9 @@ def test_staff_schedule_scoped_filtered_and_rbac(api_client, auth_client):
 
 
 @pytest.mark.django_db
-def test_staff_appointment_status_transitions_rbac_and_hook(api_client, auth_client):
+def test_staff_appointment_status_transitions_rbac_and_hook(
+    api_client, auth_client, django_capture_on_commit_callbacks
+):
     fx = _setup_portal_fixture("stt")
     d1 = timezone.now().astimezone(BAKU_TZ).date() + timedelta(days=2)
 
@@ -394,7 +396,10 @@ def test_staff_appointment_status_transitions_rbac_and_hook(api_client, auth_cli
     )
 
     # PENDING -> CONFIRMED -> IN_PROGRESS -> COMPLETED (with _notify_status_changed hook)
-    with patch("bookings.services._notify_status_changed") as mock_notify:
+    with (
+        patch("bookings.services._notify_status_changed") as mock_notify,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
         r1 = auth_client(fx["staff_u1"]).patch(url_p, {"status": "CONFIRMED"}, format="json")
         assert r1.status_code == status.HTTP_200_OK
         assert r1.data["status"] == Appointment.Status.CONFIRMED
@@ -407,7 +412,7 @@ def test_staff_appointment_status_transitions_rbac_and_hook(api_client, auth_cli
         r3 = auth_client(fx["owner"]).patch(url_c, {"status": "COMPLETED"}, format="json")
         assert r3.status_code == status.HTTP_200_OK
         assert r3.data["status"] == Appointment.Status.COMPLETED
-        assert mock_notify.call_count == 3
+    assert mock_notify.call_count == 3
 
     # Invalid transitions -> 400
     assert (
@@ -1423,3 +1428,195 @@ def test_owner_analytics_daily_monthly_excludes_cancelled_no_show_and_unpaid(aut
 
     direct = get_salon_analytics(fx["owner"], salon.id, period="monthly")
     assert direct["total_revenue"] == Decimal("105.00")
+
+
+@pytest.mark.django_db
+def test_portals_edge_cases_lists_validation_and_404s(auth_client, tmp_path, settings):
+    settings.STORAGES = LOCAL_STORAGES
+    settings.MEDIA_ROOT = tmp_path
+    settings.MEDIA_URL = "/media/"
+
+    fx = _setup_portal_fixture("edg")
+    salon = fx["salon"]
+    own_client = auth_client(fx["owner"])
+    s1_client = auth_client(fx["staff_u1"])
+
+    # Owner GET detail, photos, services, service detail, staff, staff detail, shifts, time-off
+    salon_detail = own_client.get(f"/api/owner/salons/{salon.id}/")
+    assert salon_detail.status_code == status.HTTP_200_OK
+    assert salon_detail.data["tax_id"] == salon.tax_id
+
+    assert own_client.get(f"/api/owner/salons/{salon.id}/photos/").status_code == 200
+    svc_list = own_client.get(f"/api/owner/salons/{salon.id}/services/")
+    assert svc_list.status_code == 200
+    assert len(svc_list.data["results"]) == 2
+    assert (
+        own_client.get(f"/api/owner/salons/{salon.id}/services/{fx['svc_cut'].id}/").status_code
+        == 200
+    )
+    assert (
+        own_client.get(f"/api/owner/salons/{salon.id}/services/999999/").status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+    staff_list = own_client.get(f"/api/owner/salons/{salon.id}/staff/")
+    assert staff_list.status_code == 200
+    assert len(staff_list.data["results"]) == 2
+    assert (
+        own_client.get(f"/api/owner/salons/{salon.id}/staff/{fx['staff1'].id}/").status_code
+        == 200
+    )
+    assert (
+        own_client.get(f"/api/owner/salons/{salon.id}/staff/999999/").status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+    assert (
+        own_client.get(
+            f"/api/owner/salons/{salon.id}/staff/{fx['staff1'].id}/shifts/"
+        ).status_code
+        == 200
+    )
+    assert (
+        own_client.get(
+            f"/api/owner/salons/{salon.id}/staff/{fx['staff1'].id}/time-off/"
+        ).status_code
+        == 200
+    )
+
+    # Operating hours raw list payload + empty list + missing times -> 400
+    raw_list_resp = own_client.put(
+        f"/api/owner/salons/{salon.id}/operating-hours/",
+        [{"day_of_week": 0, "open_time": "09:00", "close_time": "18:00", "is_closed": False}],
+        format="json",
+    )
+    assert raw_list_resp.status_code == status.HTTP_200_OK
+    assert (
+        own_client.put(
+            f"/api/owner/salons/{salon.id}/operating-hours/",
+            {"operating_hours": []},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.put(
+            f"/api/owner/salons/{salon.id}/operating-hours/",
+            {"operating_hours": [{"day_of_week": 1, "is_closed": False}]},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Owner PATCH field updates + cover upload + validation errors
+    new_cover = SimpleUploadedFile("new.jpg", b"\xff\xd8\xff\xe0cov", content_type="image/jpeg")
+    patch_ok = own_client.patch(
+        f"/api/owner/salons/{salon.id}/",
+        {
+            "name": "Updated Studio",
+            "gender_type": "WOMEN",
+            "latitude": "40.380000",
+            "longitude": "49.850000",
+            "tax_id": "TAX-EDG-UPDATED",
+            "cover_photo": new_cover,
+        },
+        format="multipart",
+    )
+    assert patch_ok.status_code == status.HTTP_200_OK
+    assert patch_ok.data["cover_photo_url"].startswith("/media/")
+
+    assert (
+        own_client.patch(
+            f"/api/owner/salons/{salon.id}/",
+            {"latitude": "95.0"},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.patch(
+            f"/api/owner/salons/{salon.id}/",
+            {"tax_id": fx["other_salon"].tax_id},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Photo delete validation & 404s
+    assert (
+        own_client.delete(f"/api/owner/salons/{salon.id}/photos/").status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.delete(f"/api/owner/salons/{salon.id}/photos/?photo_id=0").status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.delete(f"/api/owner/salons/{salon.id}/photos/999999/").status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+    # Service validation errors (negative price, inactive category)
+    inactive_cat = ServiceCategory.objects.create(name="Archived-Edg", is_active=False)
+    assert (
+        own_client.patch(
+            f"/api/owner/salons/{salon.id}/services/{fx['svc_cut'].id}/",
+            {"price": "-5.00"},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.patch(
+            f"/api/owner/salons/{salon.id}/services/{fx['svc_cut'].id}/",
+            {"category_id": inactive_cat.id},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Staff linking by email + invalid candidate rejections + 404s
+    email_staff = _make_user(
+        email="edg-link@bookmylook.az",
+        phone="+994509988776",
+        full_name="Link By Email",
+        role=User.Role.STAFF,
+    )
+    linked = own_client.post(
+        f"/api/owner/salons/{salon.id}/staff/",
+        {"email": "edg-link@bookmylook.az"},
+        format="json",
+    )
+    assert linked.status_code == status.HTTP_201_CREATED
+    assert linked.data["user_id"] == email_staff.id
+
+    assert (
+        own_client.post(
+            f"/api/owner/salons/{salon.id}/staff/",
+            {"user_id": fx["customer"].id},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.post(
+            f"/api/owner/salons/{salon.id}/staff/",
+            {"email": "missing-staff@bookmylook.az"},
+            format="json",
+        ).status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+    assert (
+        own_client.post(f"/api/owner/salons/{salon.id}/staff/", {}, format="json").status_code
+        == status.HTTP_400_BAD_REQUEST
+    )
+
+    # Staff resource 404s
+    assert (
+        s1_client.patch(
+            "/api/staff/shifts/999999/", {"end_time": "17:00"}, format="json"
+        ).status_code
+        == 404
+    )
+    assert s1_client.delete("/api/staff/shifts/999999/").status_code == 404
+    assert s1_client.delete("/api/staff/time-off/999999/").status_code == 404
+    assert s1_client.delete("/api/staff/portfolio-photos/999999/").status_code == 404
