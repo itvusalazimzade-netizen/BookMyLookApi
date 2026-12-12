@@ -1038,7 +1038,7 @@ def add_owner_staff(owner: User, salon_id: int, data: Mapping[str, Any]) -> Staf
             if target_user is None:
                 raise BusinessRuleError({"user_id": "User not found."})
             _validate_existing_staff_candidate(target_user, owner, field_name="user_id")
-        elif any(v is not None for v in (full_name, phone, password)):
+        elif any((v or "").strip() for v in (full_name, phone, password)):
             target_user = create_staff_user(
                 full_name=full_name or "",
                 email=email,

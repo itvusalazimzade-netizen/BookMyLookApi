@@ -262,7 +262,7 @@ class StaffTimeOffCreateSerializer(serializers.Serializer):
     end_datetime = serializers.DateTimeField()
     type = serializers.ChoiceField(choices=StaffTimeOff.Type.choices)
     reason = serializers.CharField(
-        max_length=255, required=False, allow_blank=True, default=""
+        max_length=255, required=False, allow_blank=True, allow_null=True, default=""
     )
 
 
@@ -270,9 +270,11 @@ class StaffPortfolioPhotoCreateSerializer(serializers.Serializer):
     """Dual file/URL input payload for creating a staff portfolio photo."""
 
     image = serializers.FileField(required=False, write_only=True)
-    image_url = serializers.CharField(max_length=500, required=False, allow_blank=True)
+    image_url = serializers.CharField(
+        max_length=500, required=False, allow_blank=True, allow_null=True
+    )
     caption = serializers.CharField(
-        max_length=255, required=False, allow_blank=True, default=""
+        max_length=255, required=False, allow_blank=True, allow_null=True, default=""
     )
 
 
@@ -311,7 +313,9 @@ class OwnerSalonWriteSerializer(serializers.Serializer):
     """Input payload for onboarding or updating an owner's salon."""
 
     name = serializers.CharField(max_length=150)
-    description = serializers.CharField(required=False, allow_blank=True, default="")
+    description = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, default=""
+    )
     gender_type = serializers.ChoiceField(choices=Salon.GenderType.choices)
     address = serializers.CharField(max_length=255)
     city = serializers.CharField(max_length=100)
@@ -322,11 +326,11 @@ class OwnerSalonWriteSerializer(serializers.Serializer):
     tax_id = serializers.CharField(max_length=50)
     registration_certificate = serializers.FileField(required=False, write_only=True)
     registration_certificate_url = serializers.CharField(
-        max_length=500, required=False, allow_blank=True
+        max_length=500, required=False, allow_blank=True, allow_null=True
     )
     cover_photo = serializers.FileField(required=False, write_only=True)
     cover_photo_url = serializers.CharField(
-        max_length=500, required=False, allow_blank=True
+        max_length=500, required=False, allow_blank=True, allow_null=True
     )
 
 
@@ -349,7 +353,9 @@ class SalonPhotoUploadSerializer(serializers.Serializer):
     """Dual file/URL input payload for adding a salon gallery photo."""
 
     image = serializers.FileField(required=False, write_only=True)
-    image_url = serializers.CharField(max_length=500, required=False, allow_blank=True)
+    image_url = serializers.CharField(
+        max_length=500, required=False, allow_blank=True, allow_null=True
+    )
 
 
 BIGINT_MAX = 9223372036854775807
@@ -366,7 +372,9 @@ class OwnerServiceWriteSerializer(serializers.Serializer):
 
     category_id = serializers.IntegerField(min_value=1, max_value=BIGINT_MAX)
     name = serializers.CharField(max_length=150)
-    description = serializers.CharField(required=False, allow_blank=True, default="")
+    description = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, default=""
+    )
     gender_applicability = serializers.ChoiceField(
         choices=Service.GenderApplicability.choices,
         required=False,
@@ -416,14 +424,24 @@ class OwnerStaffCreateSerializer(serializers.Serializer):
     user_id = serializers.IntegerField(
         min_value=1, max_value=BIGINT_MAX, required=False, allow_null=True
     )
-    full_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
-    email = serializers.EmailField(max_length=255, required=False, allow_blank=True)
-    phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    password = serializers.CharField(write_only=True, required=False, allow_blank=True)
-    specialization = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, default=""
+    full_name = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, allow_null=True
     )
-    bio = serializers.CharField(required=False, allow_blank=True, default="")
+    email = serializers.EmailField(
+        max_length=255, required=False, allow_blank=True, allow_null=True
+    )
+    phone = serializers.CharField(
+        max_length=20, required=False, allow_blank=True, allow_null=True
+    )
+    password = serializers.CharField(
+        write_only=True, required=False, allow_blank=True, allow_null=True
+    )
+    specialization = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, allow_null=True, default=""
+    )
+    bio = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, default=""
+    )
     is_active = serializers.BooleanField(required=False, default=True)
     service_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1, max_value=BIGINT_MAX), required=False
@@ -433,8 +451,10 @@ class OwnerStaffCreateSerializer(serializers.Serializer):
 class OwnerStaffUpdateSerializer(serializers.Serializer):
     """Update a salon staff member's profile, active status, and qualified services."""
 
-    specialization = serializers.CharField(max_length=100, required=False, allow_blank=True)
-    bio = serializers.CharField(required=False, allow_blank=True)
+    specialization = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, allow_null=True
+    )
+    bio = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     is_active = serializers.BooleanField(required=False)
     service_ids = serializers.ListField(
         child=serializers.IntegerField(min_value=1, max_value=BIGINT_MAX), required=False

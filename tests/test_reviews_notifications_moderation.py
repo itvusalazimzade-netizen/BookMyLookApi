@@ -1162,3 +1162,167 @@ def test_notifications_app_ready_scheduler_runtime_gating(monkeypatch, settings)
         monkeypatch.setattr(sys, "argv", ["/usr/local/bin/gunicorn", "config.wsgi:application"])
         notif_config.ready()
         assert mock_start.call_count == 3
+
+
+@pytest.mark.django_db
+def test_staff_owner_cancel_pending_appointment_emits_cancelled_notification_and_push(
+    auth_client, django_capture_on_commit_callbacks
+):
+    fx = _setup_fixture("pcan")
+    DeviceToken.objects.create(
+        user=fx["customer"],
+        expo_push_token="ExponentPushToken[pcan-cust]",
+        platform=DeviceToken.Platform.IOS,
+    )
+    DeviceToken.objects.create(
+        user=fx["staff_u1"],
+        expo_push_token="ExponentPushToken[pcan-staff]",
+        platform=DeviceToken.Platform.ANDROID,
+    )
+
+    future_day = timezone.now().astimezone(BAKU_TZ).date() + timedelta(days=3)
+    pending_assigned = _create_appt_direct(
+        customer=fx["customer"],
+        salon=fx["salon"],
+        staff=fx["staff1"],
+        service=fx["service"],
+        code="BML-PCAN01",
+        start_dt=_baku_dt(future_day, 10, 0),
+        appt_status=Appointment.Status.PENDING,
+    )
+    pending_unassigned = _create_appt_direct(
+        customer=fx["customer"],
+        salon=fx["salon"],
+        staff=None,
+        service=fx["service"],
+        code="BML-PCAN02",
+        start_dt=_baku_dt(future_day, 11, 0),
+        appt_status=Appointment.Status.PENDING,
+    )
+
+    owner_client = auth_client(fx["owner"])
+    with (
+        patch("notifications.services.requests.post") as mock_post,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.raise_for_status.return_value = None
+        resp = owner_client.patch(
+            f"/api/staff/appointments/{pending_assigned.id}/status/",
+            {"status": Appointment.Status.CANCELLED},
+            format="json",
+        )
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.data["status"] == Appointment.Status.CANCELLED
+    pending_assigned.refresh_from_db()
+    assert pending_assigned.cancelled_at is not None
+
+    assert (
+        Notification.objects.filter(
+            appointment=pending_assigned,
+            user=fx["customer"],
+            type=Notification.Type.CANCELLED,
+        ).count()
+        == 1
+    )
+    assert (
+        Notification.objects.filter(
+            appointment=pending_assigned,
+            user=fx["staff_u1"],
+            type=Notification.Type.CANCELLED,
+        ).count()
+        == 1
+    )
+    assert not Notification.objects.filter(
+        appointment=pending_assigned,
+        type=Notification.Type.STATUS_CHANGED,
+    ).exists()
+
+    assert mock_post.call_count == 2
+    dispatched_tokens = set()
+    for call in mock_post.call_args_list:
+        for msg in call.kwargs["json"]:
+            assert msg["data"] == {
+                "appointment_id": pending_assigned.id,
+                "type": Notification.Type.CANCELLED,
+                "confirmation_code": pending_assigned.confirmation_code,
+            }
+            dispatched_tokens.add(msg["to"])
+    assert dispatched_tokens == {
+        "ExponentPushToken[pcan-cust]",
+        "ExponentPushToken[pcan-staff]",
+    }
+
+    # Unassigned PENDING appointment cancelled by staff -> CANCELLED only for customer
+    with (
+        patch("notifications.services.requests.post") as mock_post_unassigned,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        mock_post_unassigned.return_value.status_code = 200
+        mock_post_unassigned.return_value.raise_for_status.return_value = None
+        resp2 = auth_client(fx["staff_u1"]).patch(
+            f"/api/staff/appointments/{pending_unassigned.id}/status/",
+            {"status": Appointment.Status.CANCELLED},
+            format="json",
+        )
+
+    assert resp2.status_code == status.HTTP_200_OK
+    assert (
+        Notification.objects.filter(
+            appointment=pending_unassigned,
+            user=fx["customer"],
+            type=Notification.Type.CANCELLED,
+        ).count()
+        == 1
+    )
+    assert not Notification.objects.filter(
+        appointment=pending_unassigned,
+        user=fx["staff_u1"],
+    ).exists()
+    assert mock_post_unassigned.call_count == 1
+    assert mock_post_unassigned.call_args.kwargs["json"][0]["data"]["type"] == (
+        Notification.Type.CANCELLED
+    )
+
+
+@pytest.mark.django_db
+def test_review_and_admin_category_accept_null_optional_text_fields(auth_client):
+    fx = _setup_fixture("nulltxt")
+    past_day = timezone.now().astimezone(BAKU_TZ).date() - timedelta(days=1)
+    appt_done = _create_appt_direct(
+        customer=fx["customer"],
+        salon=fx["salon"],
+        staff=fx["staff1"],
+        service=fx["service"],
+        code="BML-NULL01",
+        start_dt=_baku_dt(past_day, 10, 0),
+        appt_status=Appointment.Status.COMPLETED,
+    )
+
+    cust_client = auth_client(fx["customer"])
+    rev_resp = cust_client.post(
+        "/api/reviews/",
+        {"appointment_id": appt_done.id, "rating": 5, "comment": None},
+        format="json",
+    )
+    assert rev_resp.status_code == status.HTTP_201_CREATED
+    assert rev_resp.data["comment"] == ""
+
+    admin_client = auth_client(fx["admin"])
+    cat_resp = admin_client.post(
+        "/api/admin/categories/",
+        {"name": "Null Description Cat", "description": None, "is_active": True},
+        format="json",
+    )
+    assert cat_resp.status_code == status.HTTP_201_CREATED
+    assert cat_resp.data["description"] == ""
+
+    cat_patch = admin_client.patch(
+        f"/api/admin/categories/{cat_resp.data['id']}/",
+        {"description": None},
+        format="json",
+    )
+    assert cat_patch.status_code == status.HTTP_200_OK
+    assert cat_patch.data["description"] == ""
+

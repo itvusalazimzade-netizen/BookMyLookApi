@@ -110,5 +110,7 @@ class AdminCategoryWriteSerializer(serializers.Serializer):
     """Input payload for creating or updating a service category."""
 
     name = serializers.CharField(max_length=100)
-    description = serializers.CharField(required=False, allow_blank=True, default="")
+    description = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, default=""
+    )
     is_active = serializers.BooleanField(required=False, default=True)
