@@ -30,6 +30,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "accounts",
     "salons",
+    "bookings",
 ]
 
 MIDDLEWARE = [
@@ -181,4 +182,9 @@ SPECTACULAR_SETTINGS = {
     "SERVE_INCLUDE_SCHEMA": False,
     "SERVE_PERMISSIONS": ["rest_framework.permissions.AllowAny"],
     "COMPONENT_SPLIT_REQUEST": True,
+    "ENUM_NAME_OVERRIDES": {
+        "SalonStatusEnum": "salons.models.Salon.Status",
+        "AppointmentStatusEnum": "bookings.models.Appointment.Status",
+        "InSalonPaymentStatusEnum": "bookings.models.InSalonPayment.Status",
+    },
 }
