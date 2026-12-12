@@ -184,3 +184,37 @@ class VoucherSerializer(serializers.Serializer):
     staff = VoucherStaffSerializer(allow_null=True)
     appointment_services = VoucherServiceItemSerializer(many=True)
     payment = VoucherPaymentSerializer(allow_null=True)
+
+
+class StaffScheduleAppointmentSerializer(AppointmentSerializer):
+    """Appointment representation for staff schedules including customer details."""
+
+    customer_name = serializers.CharField(source="customer.full_name", read_only=True)
+    customer_phone = serializers.CharField(source="customer.phone", read_only=True)
+
+    class Meta(AppointmentSerializer.Meta):
+        fields = AppointmentSerializer.Meta.fields + ("customer_name", "customer_phone")
+        read_only_fields = fields
+
+
+class AppointmentStatusUpdateSerializer(serializers.Serializer):
+    """Input payload for staff/owner appointment status transitions."""
+
+    status = serializers.ChoiceField(choices=Appointment.Status.choices)
+
+
+class InSalonPaymentSettleSerializer(serializers.Serializer):
+    """Input payload for settling an in-salon payment (`UNPAID -> PAID`)."""
+
+    method = serializers.ChoiceField(choices=InSalonPayment.Method.choices)
+    status = serializers.ChoiceField(choices=InSalonPayment.Status.choices)
+
+
+class InSalonPaymentDetailSerializer(InSalonPaymentSerializer):
+    """Detailed payment response including `appointment_id`."""
+
+    appointment_id = serializers.IntegerField(read_only=True)
+
+    class Meta(InSalonPaymentSerializer.Meta):
+        fields = ("id", "appointment_id", "amount", "method", "status", "paid_at")
+        read_only_fields = fields

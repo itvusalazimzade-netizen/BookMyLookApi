@@ -7,6 +7,9 @@ from bookings.views import (
     AppointmentRescheduleView,
     AppointmentVoucherView,
     SalonSlotsView,
+    StaffAppointmentPaymentView,
+    StaffAppointmentStatusView,
+    StaffScheduleView,
 )
 
 urlpatterns = [
@@ -31,5 +34,16 @@ urlpatterns = [
         "appointments/<int:appointment_id>/cancel/",
         AppointmentCancelView.as_view(),
         name="appointment-cancel",
+    ),
+    path("staff/schedule/", StaffScheduleView.as_view(), name="staff-schedule"),
+    path(
+        "staff/appointments/<int:appointment_id>/status/",
+        StaffAppointmentStatusView.as_view(),
+        name="staff-appointment-status",
+    ),
+    path(
+        "staff/appointments/<int:appointment_id>/payment/",
+        StaffAppointmentPaymentView.as_view(),
+        name="staff-appointment-payment",
     ),
 ]

@@ -9,19 +9,14 @@ from config.exceptions import BusinessRuleError
 SELF_REGISTER_ROLES = (User.Role.CUSTOMER, User.Role.OWNER)
 
 
-def register_user(
+def _create_validated_user(
+    *,
     full_name: str,
     email: str,
     phone: str,
     password: str,
-    role: str = User.Role.CUSTOMER,
+    role: str,
 ) -> User:
-    """Register a new CUSTOMER or OWNER user with validated BCrypt-12 credentials."""
-    if role not in SELF_REGISTER_ROLES:
-        raise BusinessRuleError(
-            {"role": "Self-registration is only allowed for CUSTOMER or OWNER roles."}
-        )
-
     cleaned_name = (full_name or "").strip()
     cleaned_email = User.objects.normalize_user_email(email or "")
     cleaned_phone = (phone or "").strip()
@@ -32,6 +27,8 @@ def register_user(
         raise BusinessRuleError({"email": "Email is required."})
     if not cleaned_phone:
         raise BusinessRuleError({"phone": "Phone is required."})
+    if not password:
+        raise BusinessRuleError({"password": "Password is required."})
 
     if User.objects.filter(email__iexact=cleaned_email).exists():
         raise BusinessRuleError({"email": "A user with this email already exists."})
@@ -60,6 +57,44 @@ def register_user(
             )
     except IntegrityError as exc:
         raise BusinessRuleError("A user with this email or phone already exists.") from exc
+
+
+def register_user(
+    full_name: str,
+    email: str,
+    phone: str,
+    password: str,
+    role: str = User.Role.CUSTOMER,
+) -> User:
+    """Register a new CUSTOMER or OWNER user with validated BCrypt-12 credentials."""
+    if role not in SELF_REGISTER_ROLES:
+        raise BusinessRuleError(
+            {"role": "Self-registration is only allowed for CUSTOMER or OWNER roles."}
+        )
+    return _create_validated_user(
+        full_name=full_name,
+        email=email,
+        phone=phone,
+        password=password,
+        role=role,
+    )
+
+
+def create_staff_user(
+    *,
+    full_name: str,
+    email: str,
+    phone: str,
+    password: str,
+) -> User:
+    """Create a validated STAFF user provisioned by a salon owner."""
+    return _create_validated_user(
+        full_name=full_name,
+        email=email,
+        phone=phone,
+        password=password,
+        role=User.Role.STAFF,
+    )
 
 
 def update_user_profile(
