@@ -159,14 +159,7 @@ def create_review(
                 [ReviewPhoto(review=review, image_url=url) for url in resolved_urls]
             )
 
-        salon_avg = Review.objects.filter(salon_id=salon.id).aggregate(avg=Avg("rating"))["avg"]
-        salon.avg_rating = _quantize_rating(salon_avg)
-        salon.save(update_fields=["avg_rating"])
-
-        if staff is not None:
-            staff_avg = Review.objects.filter(staff_id=staff.id).aggregate(avg=Avg("rating"))["avg"]
-            staff.avg_rating = _quantize_rating(staff_avg)
-            staff.save(update_fields=["avg_rating"])
+        _recalculate_locked_ratings(salon, staff)
 
     return (
         Review.objects.select_related("customer", "staff__user")
@@ -175,8 +168,35 @@ def create_review(
     )
 
 
+def _recalculate_locked_ratings(salon: Salon, staff: StaffProfile | None = None) -> None:
+    """Recompute cached average ratings from visible (non-hidden) reviews."""
+    visible = Review.objects.exclude(ai_analysis__moderation_status="HIDDEN")
+    salon_avg = visible.filter(salon_id=salon.id).aggregate(avg=Avg("rating"))["avg"]
+    salon.avg_rating = _quantize_rating(salon_avg)
+    salon.save(update_fields=["avg_rating"])
+
+    if staff is not None:
+        staff_avg = visible.filter(staff_id=staff.id).aggregate(avg=Avg("rating"))["avg"]
+        staff.avg_rating = _quantize_rating(staff_avg)
+        staff.save(update_fields=["avg_rating"])
+
+
+def recalculate_review_ratings(salon_id: int, staff_id: int | None = None) -> None:
+    """Lock target salon/staff rows inside an atomic block and update average ratings."""
+    with transaction.atomic():
+        salon = Salon.objects.select_for_update(of=("self",)).filter(pk=salon_id).first()
+        if salon is None:
+            return
+        staff = (
+            StaffProfile.objects.select_for_update(of=("self",)).filter(pk=staff_id).first()
+            if staff_id is not None
+            else None
+        )
+        _recalculate_locked_ratings(salon, staff)
+
+
 def list_salon_reviews(salon_id: int) -> QuerySet[Review]:
-    """Return paginated reviews with photos for an APPROVED active-owner salon, or 404."""
+    """Return paginated visible reviews with photos for an APPROVED salon, or 404."""
     is_public = Salon.objects.filter(
         pk=salon_id,
         status=Salon.Status.APPROVED,
@@ -187,6 +207,7 @@ def list_salon_reviews(salon_id: int) -> QuerySet[Review]:
 
     return (
         Review.objects.filter(salon_id=salon_id)
+        .exclude(ai_analysis__moderation_status="HIDDEN")
         .select_related("customer", "staff__user")
         .prefetch_related(Prefetch("photos", queryset=ReviewPhoto.objects.order_by("id")))
         .order_by("-created_at", "-id")

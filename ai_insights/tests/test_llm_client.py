@@ -3,7 +3,12 @@ from unittest import mock
 import pytest
 import requests
 
-from ai_insights.llm_client import LLMError, ask_llm_json, parse_json_text
+from ai_insights.llm_client import (
+    LLMError,
+    SafetyBlockedError,
+    ask_llm_json,
+    parse_json_text,
+)
 
 
 def _gemini_response(text, status=200):
@@ -63,3 +68,37 @@ def test_unexpected_format_raises(post):
     post.return_value = response
     with pytest.raises(LLMError):
         ask_llm_json("prompt")
+
+
+@mock.patch("ai_insights.llm_client.requests.post")
+def test_prompt_feedback_safety_block_raises(post):
+    response = mock.Mock(status_code=200)
+    response.json.return_value = {"promptFeedback": {"blockReason": "SAFETY"}}
+    post.return_value = response
+    with pytest.raises(SafetyBlockedError):
+        ask_llm_json("prompt")
+
+
+@mock.patch("ai_insights.llm_client.requests.post")
+def test_candidate_finish_reason_safety_raises(post):
+    response = mock.Mock(status_code=200)
+    response.json.return_value = {
+        "candidates": [{"finishReason": "SAFETY", "content": {"parts": []}}]
+    }
+    post.return_value = response
+    with pytest.raises(SafetyBlockedError):
+        ask_llm_json("prompt")
+
+
+@mock.patch("ai_insights.llm_client.requests.post")
+def test_sends_response_schema_and_moderation_safety_settings(post, settings):
+    settings.GEMINI_API_KEY = "secret"
+    post.return_value = _gemini_response('{"sentiment": "positive"}')
+    schema = {"type": "OBJECT", "properties": {"sentiment": {"type": "STRING"}}}
+
+    ask_llm_json("prompt", response_schema=schema, allow_harmful_input=True)
+
+    payload = post.call_args.kwargs["json"]
+    assert payload["generationConfig"]["responseSchema"] == schema
+    assert len(payload["safetySettings"]) == 4
+    assert all(entry["threshold"] == "BLOCK_NONE" for entry in payload["safetySettings"])

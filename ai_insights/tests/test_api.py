@@ -149,3 +149,55 @@ def test_analyze_reviews_command_needs_key(settings, db):
     settings.GEMINI_API_KEY = ""
     with pytest.raises(CommandError):
         call_command("analyze_reviews")
+
+
+def test_summary_404_for_unapproved_salon(api_client, make_salon):
+    salon = make_salon()
+    salon.status = "PENDING"
+    salon.save(update_fields=["status"])
+    assert api_client.get(summary_url(salon.pk)).status_code == 404
+
+
+def test_flagged_list_rejects_invalid_status(admin_client, db):
+    assert admin_client.get(FLAGGED_URL + "?status=BOGUS").status_code == 400
+
+
+@mock.patch("ai_insights.services.ask_llm_json")
+def test_hidden_review_excluded_from_public_reviews_and_rating(
+    ask, api_client, admin_client, make_salon, make_review
+):
+    salon = make_salon()
+    ask.return_value = POSITIVE
+    good = make_review(salon=salon, rating=5, comment="Great!")
+    services.analyze_review(good)
+    ask.return_value = TOXIC
+    bad = make_review(salon=salon, rating=1, comment="rude staff")
+    bad_analysis = services.analyze_review(bad)
+
+    hide_resp = admin_client.patch(
+        f"{FLAGGED_URL}{bad_analysis.review_id}/",
+        {"moderation_status": "HIDDEN", "note": "Insults"},
+        format="json",
+    )
+    assert hide_resp.status_code == 200
+
+    salon.refresh_from_db()
+    assert str(salon.avg_rating) == "5.00"
+
+    reviews_resp = api_client.get(f"/api/salons/{salon.pk}/reviews/")
+    assert reviews_resp.status_code == 200
+    items = (
+        reviews_resp.data["results"]
+        if isinstance(reviews_resp.data, dict)
+        else reviews_resp.data
+    )
+    assert [item["id"] for item in items] == [good.pk]
+
+    restore_resp = admin_client.patch(
+        f"{FLAGGED_URL}{bad_analysis.review_id}/",
+        {"moderation_status": "OK", "note": "Restored"},
+        format="json",
+    )
+    assert restore_resp.status_code == 200
+    salon.refresh_from_db()
+    assert str(salon.avg_rating) == "3.00"

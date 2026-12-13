@@ -22,11 +22,25 @@ class LLMError(Exception):
     error, bad JSON...). Callers catch it so the app never crashes."""
 
 
+class SafetyBlockedError(LLMError):
+    """Raised when Gemini safety filters block the prompt or response."""
+
+
+MODERATION_SAFETY_SETTINGS = [
+    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+]
+
+SAFETY_FINISH_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST"}
+
+
 def is_configured():
     return bool(conf.gemini_api_key())
 
 
-def ask_llm_json(prompt, timeout=25):
+def ask_llm_json(prompt, timeout=25, response_schema=None, allow_harmful_input=False):
     """Send a prompt to Gemini and return its answer as a Python dict.
 
     We ask Gemini to reply in JSON (responseMimeType), so the answer can be
@@ -36,13 +50,20 @@ def ask_llm_json(prompt, timeout=25):
     if not api_key:
         raise LLMError("GEMINI_API_KEY is not set")
 
+    generation_config = {
+        "temperature": 0.1,  # low = consistent answers, not creative ones
+        "responseMimeType": "application/json",
+    }
+    if response_schema is not None:
+        generation_config["responseSchema"] = response_schema
+
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.1,  # low = consistent answers, not creative ones
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": generation_config,
     }
+    if allow_harmful_input:
+        body["safetySettings"] = MODERATION_SAFETY_SETTINGS
+
     try:
         response = requests.post(
             GEMINI_URL.format(model=conf.gemini_model()),
@@ -58,9 +79,31 @@ def ask_llm_json(prompt, timeout=25):
         raise LLMError(f"Gemini returned HTTP {response.status_code}: {response.text[:300]}")
 
     try:
-        text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        payload = response.json()
+    except ValueError as exc:
         raise LLMError("Unexpected response format from Gemini") from exc
+
+    if not isinstance(payload, dict):
+        raise LLMError("Unexpected response format from Gemini")
+
+    block_reason = (payload.get("promptFeedback") or {}).get("blockReason")
+    if block_reason:
+        raise SafetyBlockedError(f"Gemini blocked prompt: {block_reason}")
+
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise LLMError("Unexpected response format from Gemini")
+
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    finish_reason = first.get("finishReason")
+    parts = ((first.get("content") or {}).get("parts")) or []
+    text = parts[0].get("text") if parts and isinstance(parts[0], dict) else None
+
+    if finish_reason in SAFETY_FINISH_REASONS and not text:
+        raise SafetyBlockedError(f"Gemini blocked response: {finish_reason}")
+
+    if not isinstance(text, str):
+        raise LLMError("Unexpected response format from Gemini")
 
     return parse_json_text(text)
 

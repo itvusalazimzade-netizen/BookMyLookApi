@@ -3,6 +3,7 @@ from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import generics, permissions
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -35,7 +36,12 @@ class SalonReviewSummaryView(APIView):
         responses=SalonReviewSummarySerializer,
     )
     def get(self, request, salon_id):
-        salon = get_object_or_404(_salon_model(), pk=salon_id)
+        salon = get_object_or_404(
+            _salon_model(),
+            pk=salon_id,
+            status="APPROVED",
+            owner__is_active=True,
+        )
         summary = SalonReviewSummary.objects.filter(salon=salon).first()
         if summary is None:
             # Not generated yet: return an empty but valid object,
@@ -60,6 +66,12 @@ class FlaggedReviewListView(generics.ListAPIView):
     permission_classes = (IsPlatformAdmin,)
     serializer_class = FlaggedReviewSerializer
     filter_backends = ()  # filtering is done by the `status` query parameter below
+    VALID_STATUSES = {
+        ModerationStatus.PENDING_REVIEW,
+        ModerationStatus.OK,
+        ModerationStatus.HIDDEN,
+        "ALL",
+    }
 
     @extend_schema(
         tags=["AI insights"],
@@ -77,10 +89,21 @@ class FlaggedReviewListView(generics.ListAPIView):
         return super().get(request, *args, **kwargs)
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return ReviewAnalysis.objects.none()
         qs = ReviewAnalysis.objects.select_related("review", "review__salon").filter(
             Q(is_toxic=True) | Q(is_spam=True) | Q(rating_mismatch=True)
         )
-        status_param = self.request.query_params.get("status", ModerationStatus.PENDING_REVIEW)
+        raw_status = self.request.query_params.get("status")
+        status_param = (
+            raw_status.strip().upper()
+            if raw_status is not None and raw_status.strip()
+            else ModerationStatus.PENDING_REVIEW
+        )
+        if status_param not in self.VALID_STATUSES:
+            raise ValidationError(
+                {"status": "status must be PENDING_REVIEW, OK, HIDDEN, or ALL."}
+            )
         if status_param != "ALL":
             qs = qs.filter(moderation_status=status_param)
         return qs.order_by("-analyzed_at")
@@ -101,7 +124,8 @@ class ModerateReviewView(APIView):
     )
     def patch(self, request, review_id):
         analysis = get_object_or_404(
-            ReviewAnalysis.objects.select_related("review"), review_id=review_id
+            ReviewAnalysis.objects.select_related("review", "review__salon"),
+            review_id=review_id,
         )
         serializer = ModerateReviewSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
