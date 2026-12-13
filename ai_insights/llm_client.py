@@ -7,6 +7,7 @@ this file changes. Everything else calls `ask_llm_json(prompt)`.
 
 import json
 import logging
+import time
 
 import requests
 
@@ -15,6 +16,7 @@ from . import conf
 logger = logging.getLogger(__name__)
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+RETRY_BACKOFF_SECONDS = 1.5
 
 
 class LLMError(Exception):
@@ -40,7 +42,31 @@ def is_configured():
     return bool(conf.gemini_api_key())
 
 
-def ask_llm_json(prompt, timeout=25, response_schema=None, allow_harmful_input=False):
+def _supports_zero_thinking(model_name):
+    lowered = (model_name or "").strip().lower()
+    return lowered == "gemini-flash-latest" or lowered.startswith("gemini-2.5-flash")
+
+
+def _post_gemini(model, api_key, body, timeout):
+    try:
+        return requests.post(
+            GEMINI_URL.format(model=model),
+            # The key goes in a header, not the URL, so it never shows up in logs.
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise LLMError(f"Network error calling Gemini: {exc}") from exc
+
+
+def ask_llm_json(
+    prompt,
+    timeout=60,
+    response_schema=None,
+    allow_harmful_input=False,
+    max_retries=1,
+):
     """Send a prompt to Gemini and return its answer as a Python dict.
 
     We ask Gemini to reply in JSON (responseMimeType), so the answer can be
@@ -50,12 +76,15 @@ def ask_llm_json(prompt, timeout=25, response_schema=None, allow_harmful_input=F
     if not api_key:
         raise LLMError("GEMINI_API_KEY is not set")
 
+    model = conf.gemini_model()
     generation_config = {
         "temperature": 0.1,  # low = consistent answers, not creative ones
         "responseMimeType": "application/json",
     }
     if response_schema is not None:
         generation_config["responseSchema"] = response_schema
+    if _supports_zero_thinking(model):
+        generation_config["thinkingConfig"] = {"thinkingBudget": 0}
 
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -64,16 +93,31 @@ def ask_llm_json(prompt, timeout=25, response_schema=None, allow_harmful_input=F
     if allow_harmful_input:
         body["safetySettings"] = MODERATION_SAFETY_SETTINGS
 
-    try:
-        response = requests.post(
-            GEMINI_URL.format(model=conf.gemini_model()),
-            # The key goes in a header, not the URL, so it never shows up in logs.
-            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            json=body,
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        raise LLMError(f"Network error calling Gemini: {exc}") from exc
+    response = None
+    for attempt in range(max_retries + 1):
+        try:
+            response = _post_gemini(model, api_key, body, timeout)
+        except LLMError:
+            if attempt < max_retries:
+                time.sleep(RETRY_BACKOFF_SECONDS)
+                continue
+            raise
+
+        if (
+            response.status_code == 400
+            and "thinkingConfig" in generation_config
+            and "thinking" in (response.text or "").lower()
+        ):
+            generation_config.pop("thinkingConfig", None)
+            response = _post_gemini(model, api_key, body, timeout)
+            break
+
+        if response.status_code == 429 or response.status_code >= 500:
+            if attempt < max_retries:
+                time.sleep(RETRY_BACKOFF_SECONDS)
+                continue
+
+        break
 
     if response.status_code != 200:
         raise LLMError(f"Gemini returned HTTP {response.status_code}: {response.text[:300]}")
