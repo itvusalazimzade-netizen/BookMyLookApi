@@ -100,5 +100,30 @@ def test_sends_response_schema_and_moderation_safety_settings(post, settings):
 
     payload = post.call_args.kwargs["json"]
     assert payload["generationConfig"]["responseSchema"] == schema
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
     assert len(payload["safetySettings"]) == 4
     assert all(entry["threshold"] == "BLOCK_NONE" for entry in payload["safetySettings"])
+
+
+@mock.patch("ai_insights.llm_client.time.sleep")
+@mock.patch("ai_insights.llm_client.requests.post")
+def test_retries_once_on_timeout_then_succeeds(post, sleep):
+    post.side_effect = [
+        requests.Timeout("read timed out"),
+        _gemini_response('{"sentiment": "positive"}'),
+    ]
+
+    assert ask_llm_json("prompt") == {"sentiment": "positive"}
+    assert post.call_count == 2
+    sleep.assert_called_once()
+
+
+@mock.patch("ai_insights.llm_client.requests.post")
+def test_falls_back_when_thinking_config_rejected(post):
+    rejected = mock.Mock(status_code=400, text="Unknown name thinkingConfig in generationConfig")
+    post.side_effect = [rejected, _gemini_response('{"sentiment": "neutral"}')]
+
+    assert ask_llm_json("prompt") == {"sentiment": "neutral"}
+    assert post.call_count == 2
+    second_payload = post.call_args.kwargs["json"]
+    assert "thinkingConfig" not in second_payload["generationConfig"]

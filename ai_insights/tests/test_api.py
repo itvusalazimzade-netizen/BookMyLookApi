@@ -5,7 +5,7 @@ import pytest
 from django.core.management import CommandError, call_command
 
 from ai_insights import services
-from ai_insights.models import ModerationStatus, ReviewAnalysis
+from ai_insights.models import ModerationStatus, ReviewAnalysis, SalonReviewSummary
 
 TOXIC = {
     "sentiment": "negative",
@@ -201,3 +201,38 @@ def test_hidden_review_excluded_from_public_reviews_and_rating(
     assert restore_resp.status_code == 200
     salon.refresh_from_db()
     assert str(salon.avg_rating) == "3.00"
+
+
+@mock.patch("ai_insights.management.commands.analyze_reviews.time.sleep")
+@mock.patch("ai_insights.services.ask_llm_json")
+def test_analyze_reviews_refreshes_stale_salon_summary(ask, sleep, make_salon, make_review):
+    salon = make_salon()
+    ask.return_value = POSITIVE
+    services.analyze_review(make_review(salon=salon, rating=5, comment="Great!"))
+    ask.return_value = SUMMARY
+    services.summarize_salon(salon)
+
+    ask.return_value = {
+        "sentiment": "negative",
+        "is_toxic": False,
+        "is_spam": False,
+        "rating_mismatch": False,
+        "reason": "Wait time complaint",
+    }
+    services.analyze_review(make_review(salon=salon, rating=2, comment="Slow service"))
+
+    # Simulate failed background summary update after the second review was analyzed.
+    assert SalonReviewSummary.objects.get(salon=salon).review_count == 1
+
+    ask.return_value = {
+        "summary": "Mixed feedback on speed.",
+        "top_positives": ["great"],
+        "top_complaints": ["slow service"],
+    }
+    out = StringIO()
+    call_command("analyze_reviews", stdout=out)
+
+    summary = SalonReviewSummary.objects.get(salon=salon)
+    assert summary.review_count == 2
+    assert summary.positive_percent == 50
+    assert "refreshed 1 salon summaries" in out.getvalue()
