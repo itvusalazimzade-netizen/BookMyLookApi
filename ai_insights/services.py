@@ -17,10 +17,17 @@ from django.apps import apps
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 
+from reviews.services import recalculate_review_ratings
+
 from . import conf
-from .llm_client import LLMError, ask_llm_json, is_configured
+from .llm_client import LLMError, SafetyBlockedError, ask_llm_json, is_configured
 from .models import ModerationStatus, ReviewAnalysis, SalonReviewSummary, Sentiment
-from .prompts import build_analysis_prompt, build_summary_prompt
+from .prompts import (
+    ANALYSIS_RESPONSE_SCHEMA,
+    SUMMARY_RESPONSE_SCHEMA,
+    build_analysis_prompt,
+    build_summary_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,13 +55,30 @@ def sentiment_from_rating(rating):
     return Sentiment.NEGATIVE.value
 
 
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("1", "true", "yes"):
+            return True
+        if normalized in ("", "0", "false", "no", "null", "none"):
+            return False
+        raise LLMError(f"Invalid boolean value from model: {value!r}")
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if value is None:
+        return False
+    raise LLMError(f"Invalid boolean type from model: {type(value).__name__}")
+
+
 def normalize_analysis(raw, rating):
     """Check and clean the AI's answer. Never trust model output blindly."""
     sentiment = str(raw.get("sentiment", "")).strip().lower()
     if sentiment not in VALID_SENTIMENTS:
         raise LLMError(f"Invalid sentiment from model: {sentiment!r}")
 
-    rating_mismatch = bool(raw.get("rating_mismatch", False))
+    rating_mismatch = _as_bool(raw.get("rating_mismatch", False))
     # Safety net that does not depend on the AI: 4-5 stars with a negative
     # text, or 1-2 stars with a positive text, is always a mismatch.
     if (rating >= 4 and sentiment == "negative") or (rating <= 2 and sentiment == "positive"):
@@ -62,8 +86,8 @@ def normalize_analysis(raw, rating):
 
     return {
         "sentiment": sentiment,
-        "is_toxic": bool(raw.get("is_toxic", False)),
-        "is_spam": bool(raw.get("is_spam", False)),
+        "is_toxic": _as_bool(raw.get("is_toxic", False)),
+        "is_spam": _as_bool(raw.get("is_spam", False)),
         "rating_mismatch": rating_mismatch,
         "reason": str(raw.get("reason", ""))[:255],
         "source": "llm",
@@ -85,7 +109,21 @@ def classify_review_text(comment, rating):
             "reason": "No text; sentiment taken from the star rating.",
             "source": "rating_only",
         }
-    raw = ask_llm_json(build_analysis_prompt(comment, rating))
+    try:
+        raw = ask_llm_json(
+            build_analysis_prompt(comment, rating),
+            response_schema=ANALYSIS_RESPONSE_SCHEMA,
+            allow_harmful_input=True,
+        )
+    except SafetyBlockedError:
+        return {
+            "sentiment": Sentiment.NEGATIVE.value,
+            "is_toxic": True,
+            "is_spam": False,
+            "rating_mismatch": rating >= 4,
+            "reason": "Flagged automatically: review text triggered AI safety filters.",
+            "source": "llm_safety_block",
+        }
     return normalize_analysis(raw, rating)
 
 
@@ -147,15 +185,21 @@ def summarize_salon(salon):
     positives = analyses.filter(sentiment=Sentiment.POSITIVE).count()
     positive_percent = round(100 * positives / analysed) if analysed else None
 
-    texts = [
-        (r.rating, r.comment)
-        for r in visible_reviews[: conf.MAX_REVIEWS_IN_SUMMARY]
-        if (r.comment or "").strip()
-    ]
+    texts = []
+    for r_rating, r_comment in visible_reviews.exclude(comment="").values_list(
+        "rating", "comment"
+    ):
+        if (r_comment or "").strip():
+            texts.append((r_rating, r_comment))
+            if len(texts) >= conf.MAX_REVIEWS_IN_SUMMARY:
+                break
 
     defaults = {"review_count": review_count, "positive_percent": positive_percent}
     if texts:
-        raw = ask_llm_json(build_summary_prompt(salon.name, texts, conf.summary_language()))
+        raw = ask_llm_json(
+            build_summary_prompt(salon.name, texts, conf.summary_language()),
+            response_schema=SUMMARY_RESPONSE_SCHEMA,
+        )
         summary = str(raw.get("summary", "")).strip()
         if not summary:
             raise LLMError("Model returned an empty summary")
@@ -223,8 +267,18 @@ def schedule_review_processing(review):
     transaction.on_commit(lambda: _in_background(process_new_review, review.pk))
 
 
+def _has_visible_text_reviews(salon_id):
+    Review = _review_model()
+    comments = (
+        Review.objects.filter(salon_id=salon_id)
+        .exclude(ai_analysis__moderation_status=ModerationStatus.HIDDEN)
+        .values_list("comment", flat=True)
+    )
+    return any((comment or "").strip() for comment in comments)
+
+
 def schedule_salon_summary(salon_id):
-    if not is_configured():
+    if not is_configured() and _has_visible_text_reviews(salon_id):
         return
     transaction.on_commit(lambda: _in_background(refresh_salon_summary, salon_id))
 
@@ -241,18 +295,19 @@ def _write_audit_log(actor, analysis, old_status, new_status, note):
     except (LookupError, ValueError):
         return
     try:
-        AuditLog.objects.create(
-            actor=actor,
-            action="REVIEW_MODERATED",
-            target_type="review",
-            target_id=analysis.review_id,
-            details={
-                "from": old_status,
-                "to": new_status,
-                "note": note,
-                "ai_reason": analysis.reason,
-            },
-        )
+        with transaction.atomic():
+            AuditLog.objects.create(
+                actor=actor,
+                action="REVIEW_MODERATED",
+                target_type="REVIEW",
+                target_id=analysis.review_id,
+                details={
+                    "from": old_status,
+                    "to": new_status,
+                    "note": note,
+                    "ai_reason": analysis.reason,
+                },
+            )
     except Exception:
         logger.exception("Could not write audit log for review moderation")
 
@@ -267,6 +322,7 @@ def moderate_review(analysis, admin_user, new_status, note=""):
     analysis.moderated_at = timezone.now()
     analysis.save(update_fields=["moderation_status", "moderated_by", "moderated_at"])
     _write_audit_log(admin_user, analysis, old_status, new_status, note)
+    recalculate_review_ratings(analysis.review.salon_id, analysis.review.staff_id)
     # Hiding/unhiding changes which reviews count, so refresh the summary.
     schedule_salon_summary(analysis.review.salon_id)
     return analysis
