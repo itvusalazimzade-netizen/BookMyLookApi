@@ -34,6 +34,7 @@ INSTALLED_APPS = [
     "reviews",
     "notifications",
     "moderation",
+    "ai_insights",
 ]
 
 MIDDLEWARE = [
